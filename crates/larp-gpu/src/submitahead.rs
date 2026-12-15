@@ -55,11 +55,23 @@ fn opted_value(v: &str) -> bool {
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// Whether `LARP_SUBMIT_AHEAD` is active (default ON on `<= 8T` CPUs when late submission is available; env overridable).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        let wanted = match std::env::var("LARP_SUBMIT_AHEAD").ok().as_deref().map(str::trim) {
+            Some(v) if opted_value(v) => true,
+            Some(v)
+                if v == "0"
+                    || v.eq_ignore_ascii_case("off")
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("no") =>
+            {
+                false
+            }
+            _ => crate::host::effective_frame_threads() <= 8,
+        };
+        if !wanted {
             return false;
         }
         if !crate::host::late() {

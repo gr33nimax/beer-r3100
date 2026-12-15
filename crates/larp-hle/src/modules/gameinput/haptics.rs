@@ -314,12 +314,10 @@ fn start_player() {
         return;
     }
     *lock() = Some(Ring::new(RING));
-    ACTIVE.store(true, Ordering::Release);
     if let Err(e) = std::thread::Builder::new()
         .name("larp-haptics".into())
         .spawn(player::run)
     {
-        ACTIVE.store(false, Ordering::Release);
         PLAYER_STARTED.store(false, Ordering::Release);
         tracing::warn!(error = %e, "haptics: the player thread did not start");
         return;
@@ -643,6 +641,7 @@ mod player {
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
     pub fn run() {
+        crate::modules::placement::bind_background_ecores(true);
         // SAFETY: COM on this thread of ours.
         if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
             tracing::warn!(error = %e, "haptics: no COM; not played");
@@ -655,12 +654,14 @@ mod player {
             match unsafe { find() } {
                 Ok(Some((device, name))) => {
                     announced = false;
+                    super::ACTIVE.store(true, Ordering::Release);
                     // SAFETY: as above.
                     if let Err(e) = unsafe { play(&device, &name) } {
                         if !STOPPING.load(Ordering::Acquire) {
                             tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
                         }
                     }
+                    super::ACTIVE.store(false, Ordering::Release);
                 }
                 Ok(None) if !announced => {
                     tracing::warn!(
@@ -677,7 +678,12 @@ mod player {
             if STOPPING.load(Ordering::Acquire) {
                 break;
             }
-            super::wait_for_retry(before_probe, Duration::from_secs(3));
+            let retry = if announced {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(3)
+            };
+            super::wait_for_retry(before_probe, retry);
         }
     }
 

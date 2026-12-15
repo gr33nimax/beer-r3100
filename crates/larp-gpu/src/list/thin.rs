@@ -69,7 +69,8 @@ fn chunk() -> usize {
             return n.min(16 * CHUNK);
         }
         let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-        if cpus <= 8 { 1024 } else { CHUNK }
+        let _ = cpus;
+        CHUNK
     })
 }
 
@@ -633,7 +634,13 @@ impl PriorityMode {
 
 fn priority_mode() -> PriorityMode {
     static MODE: OnceLock<PriorityMode> = OnceLock::new();
-    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        let env = std::env::var("LARP_THIN_PRIORITY").ok();
+        if env.is_none() && std::thread::available_parallelism().map_or(8, |n| n.get()) <= 8 {
+            return PriorityMode::AboveNormal;
+        }
+        PriorityMode::parse(env.as_deref())
+    })
 }
 
 #[inline]
@@ -1338,7 +1345,7 @@ fn threads() -> usize {
     // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
     // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
     // keeps both title and translator threads off each other's cores.
-    if cpus <= 8 { 2 } else { (cpus / 2).clamp(2, 8) }
+    if cpus <= 8 { 3 } else { (cpus / 2).clamp(2, 8) }
 }
 
 #[cfg(test)]

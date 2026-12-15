@@ -5351,19 +5351,9 @@ impl State {
             // The title may release the pipeline before it submits the list.
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
-        // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
-        // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
-            (false, false, false, false);
-        for s in &p.stages {
-            any_lists |= s.plan.lists;
-            any_promoted_srvs |= !s.promoted_srvs.is_empty();
-            any_promoted_views |= !s.promoted_table_srvs.is_empty()
-                || s.promoted_bundle.is_some()
-                || !s.promoted_table_uavs.is_empty()
-                || s.promoted_uav_bundle.is_some();
-            any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
-        }
+        // Precomputed per-pipeline stage flags avoid scanning stages on every draw.
+        let (any_lists, any_promoted_srvs, any_promoted_views, any_promoted_cbvs) =
+            (p.any_lists, p.any_promoted_srvs, p.any_promoted_views, p.any_promoted_cbvs);
         let list_ctx = if any_lists || any_promoted_views {
             match self.heaps[0] {
                 0 => None,
@@ -5410,7 +5400,7 @@ impl State {
         let promoted_cache_on = promoted_stage_cache_enabled();
         let pso_raw = p.pso.as_raw() as usize;
         let mut writes_buffers = false;
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -5443,7 +5433,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                self.table_lists(list, t, plan, compute, list_ctx, &mut made)
+                self.table_lists(list, t, plan, compute, list_ctx, stage_idx == 0, &mut made)
             } else {
                 #[cfg(feature = "diagnostics")]
                 if !plan.table_used.is_empty() {
@@ -6644,7 +6634,12 @@ impl State {
                 }
             })
         });
-        list.bump_indirect_epoch();
+        if p.stages.iter().any(|s| {
+            let sh = s.translated();
+            sh.replaced || sh.stores
+        }) {
+            list.bump_indirect_epoch();
+        }
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -8746,6 +8741,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        skip_textures_now: bool,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -8753,7 +8749,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
         let handle = self.with_table_scratch(|state, scratch| {
-            state.stage_lists(list, t, plan, compute, list_ctx, made, scratch)
+            state.stage_lists(list, t, plan, compute, list_ctx, skip_textures_now, made, scratch)
         });
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -8798,6 +8794,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        skip_textures_now: bool,
         made: &mut Vec<(u8, u32)>,
         scratch: &mut TableScratch,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -8813,7 +8810,9 @@ impl State {
         // The counts the lists stand under, before any record's slot is
         // loaded. Earlier stages can move staged slots or write texture UAVs.
         let now = {
-            self.seen.textures_now(list);
+            if !skip_textures_now {
+                self.seen.textures_now(list);
+            }
             Counts {
                 moved: crate::descriptor::stage::moved(),
                 buffers: self.seen.buffers_emptied,

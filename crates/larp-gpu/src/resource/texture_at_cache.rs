@@ -22,7 +22,12 @@ fn requested(raw: Option<&str>) -> bool {
 
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| requested(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref()))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_TEXTURE_AT_CACHE")
+            .ok()
+            .as_deref()
+            .map_or(true, |raw| requested(Some(raw)))
+    })
 }
 
 type Entries = FastMap<(u64, [u32; 14]), This>;

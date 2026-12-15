@@ -125,13 +125,17 @@ pub(crate) fn for_kind(kind: u32) -> usize {
     if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
 }
 
-/// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
-/// the graphics host queue too, in the order they are submitted, to tell
-/// whether a fault needs the two queues.
+/// `LARP_ONE_QUEUE`: the title's compute queues' submissions run on
+/// the graphics host queue too. Defaults ON on `<= 8T` CPUs to cut cross-queue
+/// fence synchronization/waits on 4C/8T hosts (`LARP_ONE_QUEUE=0` opts out).
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_ONE_QUEUE").is_some_and(|v| v == "1");
+        let on = match std::env::var("LARP_ONE_QUEUE").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true" | "ON" | "TRUE") => true,
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+            _ => crate::host::effective_frame_threads() <= 8,
+        };
         if on {
             tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
         }

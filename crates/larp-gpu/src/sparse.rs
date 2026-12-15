@@ -229,7 +229,15 @@ fn tier(device: &ID3D12Device) -> i32 {
     // capture: a replay builds the structures again in buffers it maps itself, and one of a
     // capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight
     // Graphics 2026.4 under Proton; whether the mappings are why is not shown).
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && std::env::var_os("LARP_RT_WHOLE").is_some() {
+    let rt_whole = match std::env::var("LARP_RT_WHOLE").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        Some(_) => true,
+        None => {
+            crate::host::effective_frame_threads() <= 8
+                && crate::host::host().is_some_and(|h| h.adapter_memory() >= 10 * (1u64 << 30))
+        }
+    };
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && rt_whole {
         tracing::info!(
             tier,
             "LARP_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \

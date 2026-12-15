@@ -352,7 +352,19 @@ pub(crate) fn prefer_primary_ccx() {
     if primary == 0 {
         return;
     }
-    let ideal = primary.trailing_zeros();
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut bits = [0u32; 64];
+    let mut n = 0usize;
+    let mut rem = primary;
+    while rem != 0 {
+        bits[n] = rem.trailing_zeros();
+        n += 1;
+        rem &= rem - 1;
+    }
+    let turn = NEXT.fetch_add(1, Relaxed) % n;
+    let half = n.div_ceil(2);
+    let idx = if turn < half { turn * 2 } else { (turn - half) * 2 + 1 }.min(n - 1);
+    let ideal = bits[idx];
     let set = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32);
     let _ = set(current_thread(), ideal);
 }

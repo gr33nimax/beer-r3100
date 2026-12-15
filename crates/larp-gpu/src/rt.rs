@@ -3841,6 +3841,22 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
+    let flags = job.flags & !PERFORM_UPDATE;
+    // Recording fills in GPU addresses but preserves the presence of each
+    // transform. Compute the signature directly without cloning `geometries` on cache hits.
+    let (geom_sig, stride_mix) =
+        geom_signature_with_transforms(job.top, job.count, &job.geometries, &job.transforms);
+    job.geom_sig = geom_sig;
+    let key = (job.top, flags, job.count, geom_sig, stride_mix);
+    thread_local! {
+        static PREBUILD_CACHE: std::cell::RefCell<
+            crate::host::FastMap<(bool, u32, u32, u64, u64), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>,
+        > = std::cell::RefCell::new(crate::host::FastMap::default());
+    }
+    if let Ok(Some(cached)) = PREBUILD_CACHE.try_with(|c| c.borrow().get(&key).copied()) {
+        job.info = cached;
+        return;
+    }
     let stand_in = ready.empty_gpu;
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
@@ -3853,12 +3869,17 @@ fn size_job(ready: &Ready, job: &mut Job) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    // Recording fills in GPU addresses but preserves the presence of each
-    // transform. Only presence, never the stand-in address, enters the hash.
-    job.geom_sig = geom_signature(job.top, job.count, &geometries);
-    let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
+    let inputs = host_inputs(job.top, flags, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    let info = job.info;
+    let _ = PREBUILD_CACHE.try_with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(key, info);
+    });
 }
 
 thread_local! {
@@ -3911,16 +3932,23 @@ struct Header {
     descs: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawHeader {
+    kind: u32,
+    flags: u32,
+    count: u32,
+    layout: u32,
+    descs: u64,
+}
+const _: () = assert!(size_of::<RawHeader>() == 24);
+
 fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
-        return Err(Refusal::Unreadable);
-    };
-    if count > 0 && layout != 0 {
+    let raw = read::<RawHeader>(at).ok_or(Refusal::Unreadable)?;
+    if raw.count > 0 && raw.layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    Ok(Header { top: raw.kind == 0, flags: raw.flags & 0x3F, count: raw.count, descs: raw.descs })
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -3951,18 +3979,41 @@ struct Described {
 /// null and at nothing behind it: each address the build will have (a transform where the
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawGeometry {
+    kind: u32,
+    flags: u32,
+    transform: u64,
+    index_format: u32,
+    vertex_format: u32,
+    indices: u32,
+    vertices: u32,
+    ib: u64,
+    vb: u64,
+    stride_word: u64,
+}
+const _: () = assert!(size_of::<RawGeometry>() == 56);
+
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+    let raw = match read::<RawGeometry>(g) {
+        Some(raw) => raw,
+        None => {
+            return Err(match read::<u32>(g) {
+                Some(k) if k != 0 => Refusal::Procedural,
+                _ => Refusal::Unreadable,
+            });
+        }
+    };
+    if raw.kind != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let flags = raw.flags;
+    let transform = raw.transform;
+    let (index_format, vertex_format) = (raw.index_format, raw.vertex_format);
+    let (indices, vertices) = (raw.indices, raw.vertices);
+    let (ib, vb) = (raw.ib, raw.vb);
+    let stride_word = raw.stride_word;
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -7388,14 +7439,25 @@ fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, ge
 
 /// Stable signature of an RT structure's geometry/instance layout for validating in-place
 /// `PERFORM_UPDATE` compatibility (larp #5464).
+#[cfg(test)]
 fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+    geom_signature_with_transforms(top, count, geometries, &[]).0
+}
+
+fn geom_signature_with_transforms(
+    top: bool,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    transforms: &[(usize, u64, [u32; 12])],
+) -> (u64, u64) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut sh = std::collections::hash_map::DefaultHasher::new();
     top.hash(&mut h);
     count.hash(&mut h);
     if !top {
         geometries.len().hash(&mut h);
-        for d in geometries {
+        for (idx, d) in geometries.iter().enumerate() {
             d.Type.0.hash(&mut h);
             d.Flags.0.hash(&mut h);
             if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
@@ -7405,7 +7467,9 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
                 t.VertexCount.hash(&mut h);
                 t.IndexFormat.0.hash(&mut h);
                 t.IndexCount.hash(&mut h);
-                (t.Transform3x4 != 0).hash(&mut h);
+                let has_transform = t.Transform3x4 != 0 || transforms.iter().any(|x| x.0 == idx);
+                has_transform.hash(&mut h);
+                t.VertexBuffer.StrideInBytes.hash(&mut sh);
             } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
                 // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS`.
                 let a = unsafe { d.Anonymous.AABBs };
@@ -7413,7 +7477,37 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
             }
         }
     }
-    h.finish()
+    (h.finish(), sh.finish())
+}
+
+#[cfg(test)]
+mod size_cache_tests {
+    use super::*;
+
+    #[test]
+    fn geom_signature_with_transforms_matches_patched_geometries() {
+        let base = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 300,
+                    VertexCount: 120,
+                    IndexBuffer: 0x1000,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 0x2000, StrideInBytes: 12 },
+                },
+            },
+        };
+        let mut patched = vec![base, base];
+        patched[1].Anonymous.Triangles.Transform3x4 = 0xDEAD_BEEF;
+        let expected = geom_signature(false, 2, &patched);
+        let transforms = vec![(1usize, 0xCAFEu64, [0u32; 12])];
+        let (actual, _) = geom_signature_with_transforms(false, 2, &[base, base], &transforms);
+        assert_eq!(actual, expected);
+    }
 }
 
 #[cfg(test)]

@@ -879,6 +879,11 @@ pub(crate) struct HostPipeline {
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Precomputed stage capabilities for `State::bind` (avoids scanning `stages` per draw).
+    pub(crate) any_lists: bool,
+    pub(crate) any_promoted_srvs: bool,
+    pub(crate) any_promoted_views: bool,
+    pub(crate) any_promoted_cbvs: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Arc<[Input]>,
@@ -1588,6 +1593,19 @@ impl HostPipeline {
                 },
             )
         };
+        let stage_flags = |stages: &[Stage]| -> (bool, bool, bool, bool) {
+            let (mut lists, mut srvs, mut views, mut cbvs) = (false, false, false, false);
+            for s in stages {
+                lists |= s.plan.lists;
+                srvs |= !s.promoted_srvs.is_empty();
+                views |= !s.promoted_table_srvs.is_empty()
+                    || s.promoted_bundle.is_some()
+                    || !s.promoted_table_uavs.is_empty()
+                    || s.promoted_uav_bundle.is_some();
+                cbvs |= !s.promoted_cbvs.is_empty();
+            }
+            (lists, srvs, views, cbvs)
+        };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1623,6 +1641,7 @@ impl HostPipeline {
             });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let (any_lists, any_promoted_srvs, any_promoted_views, any_promoted_cbvs) = stage_flags(&bound);
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
@@ -1632,6 +1651,10 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
+                any_lists,
+                any_promoted_srvs,
+                any_promoted_views,
+                any_promoted_cbvs,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1690,6 +1713,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let (any_lists, any_promoted_srvs, any_promoted_views, any_promoted_cbvs) = stage_flags(&bound);
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
@@ -1699,6 +1723,10 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
+                any_lists,
+                any_promoted_srvs,
+                any_promoted_views,
+                any_promoted_cbvs,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1838,6 +1866,7 @@ impl HostPipeline {
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
+        let (any_lists, any_promoted_srvs, any_promoted_views, any_promoted_cbvs) = stage_flags(&bound);
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
@@ -1847,6 +1876,10 @@ impl HostPipeline {
             pso_unk,
             root_unk,
             stages: bound,
+            any_lists,
+            any_promoted_srvs,
+            any_promoted_views,
+            any_promoted_cbvs,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,

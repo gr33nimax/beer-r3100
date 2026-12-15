@@ -1433,7 +1433,7 @@ fn workers() -> &'static Workers {
     });
     STARTED.call_once(|| {
         let logical = crate::host::effective_frame_threads();
-        let n = if logical <= 8 { 1 } else { (logical / 4).clamp(2, 6) };
+        let n = if logical <= 8 { 2 } else { (logical / 4).clamp(2, 6) };
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();

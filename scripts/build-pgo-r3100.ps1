@@ -46,6 +46,9 @@ if ($Stage -eq 'Instrument') {
     & $buildScript -ExtraRustFlags "-C profile-generate=$pgoDir"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    # Discard any compile-time build.rs/proc-macro .profraw files so Finalize merges only vodka.exe gameplay data.
+    Get-ChildItem -LiteralPath $pgoDir -Filter '*.profraw' -ErrorAction SilentlyContinue | Remove-Item -Force
+
     Write-Host ''
     Write-Host 'Next steps for PGO Stage 1 -> Stage 2:'
     Write-Host '  1. Run launch-vodka-r3100.cmd and drive around the city for 2-3 minutes.'

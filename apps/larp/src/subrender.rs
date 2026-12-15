@@ -975,6 +975,31 @@ mod tests {
             assert_eq!(unsafe { larp_test_site_5120(a, b) }, a.wrapping_mul(3) ^ b);
         }
     }
+
+    #[test]
+    fn light_sync_fast_signal_never_misses_waiter() {
+        for iter in 0..50u64 {
+            let epoch = super::light_sync_reset();
+            assert_eq!(super::LIGHT_WAITERS.load(Ordering::Acquire), 0);
+            super::TLS_LIGHT_EPOCH.with(|e| e.set(epoch));
+            let t = std::thread::spawn(move || {
+                super::TLS_LIGHT_EPOCH.with(|e| e.set(epoch));
+                if iter % 2 == 0 {
+                    std::thread::yield_now();
+                }
+                super::light_wait_past_46();
+            });
+            if iter % 2 == 1 {
+                std::thread::yield_now();
+            }
+            super::light_signal_past_46();
+            t.join().unwrap();
+            assert_eq!(super::LIGHT_WAITERS.load(Ordering::Acquire), 0);
+        }
+        let _ = super::light_sync_reset();
+        super::light_signal_part_a_done();
+        super::light_signal_part_b_done();
+    }
 }
 
 unsafe extern "C" {
@@ -2446,11 +2471,14 @@ fn lighting_split_3way_enabled() -> bool {
 fn lighting_split_4way_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        lighting_split_3way_enabled()
-            && !matches!(
-                std::env::var("LARP_LIGHTING_SPLIT_4WAY").ok().as_deref().map(str::trim),
-                Some("0" | "false" | "off" | "no")
-            )
+        if !lighting_split_3way_enabled() {
+            return false;
+        }
+        match std::env::var("LARP_LIGHTING_SPLIT_4WAY").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true" | "ON" | "TRUE") => true,
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO") => false,
+            _ => std::thread::available_parallelism().map_or(8, |n| n.get()) > 8,
+        }
     })
 }
 
@@ -2661,9 +2689,17 @@ static PAST_46_FAST: AtomicBool = AtomicBool::new(true);
 static PAST_47_FAST: AtomicBool = AtomicBool::new(true);
 static PART_A_DONE_FAST: AtomicBool = AtomicBool::new(true);
 static PART_B_DONE_FAST: AtomicBool = AtomicBool::new(true);
+static LIGHT_WAITERS: AtomicUsize = AtomicUsize::new(0);
 // (epoch, past_46, past_47, part_a_done, part_b_done)
 static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool)>, Condvar) =
     (Mutex::new((0, true, true, true, true)), Condvar::new());
+
+struct LightWaiterGuard;
+impl Drop for LightWaiterGuard {
+    fn drop(&mut self) {
+        LIGHT_WAITERS.fetch_sub(1, Ordering::Release);
+    }
+}
 
 static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
@@ -2756,9 +2792,12 @@ fn light_signal_past_46() {
     if PAST_46_FAST.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    LIGHT_SYNC.1.notify_all();
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if LIGHT_WAITERS.load(Ordering::SeqCst) > 0 {
+        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+        LIGHT_SYNC.1.notify_all();
+    }
 }
 
 fn light_signal_past_47() {
@@ -2766,10 +2805,13 @@ fn light_signal_past_47() {
     if PAST_47_FAST.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    g.2 = true;
-    LIGHT_SYNC.1.notify_all();
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if LIGHT_WAITERS.load(Ordering::SeqCst) > 0 {
+        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+        g.2 = true;
+        LIGHT_SYNC.1.notify_all();
+    }
 }
 
 fn light_signal_part_a_done() {
@@ -2778,35 +2820,50 @@ fn light_signal_part_a_done() {
     if PART_A_DONE_FAST.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    g.2 = true;
-    g.3 = true;
-    LIGHT_SYNC.1.notify_all();
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if LIGHT_WAITERS.load(Ordering::SeqCst) > 0 {
+        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+        g.2 = true;
+        g.3 = true;
+        LIGHT_SYNC.1.notify_all();
+    }
 }
 
 fn light_signal_part_b_done() {
     if PART_B_DONE_FAST.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.4 = true;
-    LIGHT_SYNC.1.notify_all();
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if LIGHT_WAITERS.load(Ordering::SeqCst) > 0 {
+        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.4 = true;
+        LIGHT_SYNC.1.notify_all();
+    }
 }
 
 fn light_wait_past_46() {
     if PAST_46_FAST.load(Ordering::Acquire) {
         return;
     }
+    for _ in 0..32 {
+        if PAST_46_FAST.load(Ordering::Acquire) {
+            return;
+        }
+        std::hint::spin_loop();
+    }
     let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
     let prof = lighting_prof_enabled();
     let time_wait = prof || a2_first_enabled();
     let start = time_wait.then(light_prof_now_us);
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    while g.0 == my_epoch && !g.1 {
-        g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+    LIGHT_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let _waiter = LightWaiterGuard;
+    if !PAST_46_FAST.load(Ordering::SeqCst) {
+        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        while g.0 == my_epoch && !g.1 && !PAST_46_FAST.load(Ordering::Acquire) {
+            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
     }
-    drop(g);
     if let Some(start) = start {
         let elapsed = light_prof_now_us().saturating_sub(start);
         TLS_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
@@ -2822,24 +2879,42 @@ fn light_wait_part_c() {
         return;
     }
     let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
-    let ready_fast = || match mode {
+    let ready_fast = |ord: Ordering| match mode {
         ThreeWaySync::None => true,
-        ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Past47 => PAST_47_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
+        ThreeWaySync::Past46 => PAST_46_FAST.load(ord),
+        ThreeWaySync::Past47 => PAST_47_FAST.load(ord),
+        ThreeWaySync::Full => PART_A_DONE_FAST.load(ord) && PART_B_DONE_FAST.load(ord),
     };
-    if !ready_fast() {
-        let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-        while g.0 == my_epoch
-            && !match mode {
-                ThreeWaySync::None => true,
-                ThreeWaySync::Past46 => g.1,
-                ThreeWaySync::Past47 => g.2,
-                ThreeWaySync::Full => g.3 && g.4,
+    if !ready_fast(Ordering::Acquire) {
+        let mut hit = false;
+        for _ in 0..32 {
+            if ready_fast(Ordering::Acquire) {
+                hit = true;
+                break;
             }
-        {
-            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+            std::hint::spin_loop();
+        }
+        if !hit {
+            LIGHT_WAITERS.fetch_add(1, Ordering::SeqCst);
+            let _waiter = LightWaiterGuard;
+            if !ready_fast(Ordering::SeqCst) {
+                let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
+                let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+                while g.0 == my_epoch
+                    && !match mode {
+                        ThreeWaySync::None => true,
+                        ThreeWaySync::Past46 => g.1 || PAST_46_FAST.load(Ordering::Acquire),
+                        ThreeWaySync::Past47 => g.2 || PAST_47_FAST.load(Ordering::Acquire),
+                        ThreeWaySync::Full => {
+                            (g.3 && g.4)
+                                || (PART_A_DONE_FAST.load(Ordering::Acquire)
+                                    && PART_B_DONE_FAST.load(Ordering::Acquire))
+                        }
+                    }
+                {
+                    g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            }
         }
     }
     if t0 != 0 {
@@ -2853,10 +2928,24 @@ fn light_wait_at_4e(role: u8) {
     }
     let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
     if !PART_A_DONE_FAST.load(Ordering::Acquire) {
-        let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-        while g.0 == my_epoch && !g.3 {
-            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        let mut hit = false;
+        for _ in 0..32 {
+            if PART_A_DONE_FAST.load(Ordering::Acquire) {
+                hit = true;
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        if !hit {
+            LIGHT_WAITERS.fetch_add(1, Ordering::SeqCst);
+            let _waiter = LightWaiterGuard;
+            if !PART_A_DONE_FAST.load(Ordering::SeqCst) {
+                let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
+                let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+                while g.0 == my_epoch && !g.3 && !PART_A_DONE_FAST.load(Ordering::Acquire) {
+                    g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            }
         }
     }
     if t0 != 0 {

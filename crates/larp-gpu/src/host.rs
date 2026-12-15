@@ -2797,7 +2797,7 @@ fn pending_close_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         if effective_frame_threads() <= 8 {
-            4
+            if crate::list::thin_on() { 0 } else { 4 }
         } else {
             MOST_PENDING_CLOSES
         }
@@ -4186,8 +4186,14 @@ static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
 fn heap_scatter_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_SCATTER")
-            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        match std::env::var("LARP_HEAP_SCATTER").ok().as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") => false,
+            Some(_) => true,
+            None => true,
+        }
     })
 }
 
@@ -7087,7 +7093,8 @@ fn boost_mmcss_games() -> MmcssGuard {
     static USE_MMCSS: OnceLock<bool> = OnceLock::new();
     let use_mmcss = *USE_MMCSS.get_or_init(|| match std::env::var("LARP_MMCSS_RELAY").ok().as_deref().map(str::trim) {
         Some("1" | "on" | "true" | "ON" | "TRUE") => true,
-        _ => false,
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        _ => effective_frame_threads() <= 8 && !on_wine(),
     });
     use windows::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
@@ -11486,22 +11493,24 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
-        // Drain the heap while the CPU is still preparing. The late drain
-        // covers writes announced during preparation. It can share the copy
-        // fence with this drain if neither needs an early graphics wait.
-        if crate::heapfeed::queued() {
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.heap_send(this_submission, prelude_sends.as_mut());
-        }
-        if !own {
-            // Drain any already-queued piece and owned buffer uploads early and
-            // signal the copy queue immediately so copy DMA overlaps submission prep
-            // (OceanDrive 58d4718b8b).
-            self.pieces_send(this_submission);
-            if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission, prelude_sends.as_mut());
+        // Drain the heap while the CPU is still preparing. On `<= 8T` CPUs, skip
+        // this speculative early copy-queue drain/signal and flush once in the
+        // late drain below so copy DMA setup doesn't execute twice per submit.
+        if effective_frame_threads() > 8 {
+            if crate::heapfeed::queued() {
+                crate::submitzones::to(crate::submitzones::Place::SmallSend);
+                self.heap_send(this_submission, prelude_sends.as_mut());
             }
-            self.signal_copies();
+            if !own {
+                // Drain any already-queued piece and owned buffer uploads early and
+                // signal the copy queue immediately so copy DMA overlaps submission prep
+                // (OceanDrive 58d4718b8b).
+                self.pieces_send(this_submission);
+                if crate::shadow::owned_sends_waiting() {
+                    self.small_send(this_submission, prelude_sends.as_mut());
+                }
+                self.signal_copies();
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
@@ -13745,6 +13754,13 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
+        if let Some(Step::GpuWrite(last_shadow, last_addr, last_len)) = deferred.copies.last()
+            && std::sync::Arc::ptr_eq(last_shadow, shadow)
+            && *last_addr == address
+            && *last_len == len
+        {
+            return;
+        }
         deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         deferred.note_gpu_write(address, len);
         self.mark_dirty(DIRTY_GPU_WRITES);
