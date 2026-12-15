@@ -74,12 +74,10 @@ enum PreloadNoDepthMode {
 fn parse_preload_no_depth_mode_with_ram(
     val: Option<&str>,
     on_wine: bool,
-    ram_gib: Option<u64>,
+    _ram_gib: Option<u64>,
 ) -> PreloadNoDepthMode {
     let default = if on_wine {
         PreloadNoDepthMode::Drawn
-    } else if ram_gib.is_some_and(|gb| gb >= 48) {
-        PreloadNoDepthMode::All
     } else {
         PreloadNoDepthMode::Auto
     };
@@ -175,14 +173,10 @@ fn retention(raw: &str) -> Retention {
     }
 }
 
-fn retention_with_ram(raw: Option<&str>, ram_gib: Option<u64>) -> Retention {
+fn retention_with_ram(raw: Option<&str>, _ram_gib: Option<u64>) -> Retention {
     let trimmed = raw.map(str::trim).unwrap_or_default();
     if trimmed.is_empty() {
-        if ram_gib.is_some_and(|gb| gb >= 48) {
-            Retention::Base
-        } else {
-            Retention::Default
-        }
+        Retention::Default
     } else {
         retention(trimmed)
     }
@@ -4671,10 +4665,10 @@ mod tests {
     #[test]
     fn preload_no_depth_mode_parsing_and_ram_floors() {
         assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
-        assert_eq!(parse_preload_no_depth_mode_with_ram(None, false, Some(64)), PreloadNoDepthMode::All);
-        assert_eq!(parse_preload_no_depth_mode_with_ram(Some("auto"), false, Some(64)), PreloadNoDepthMode::Auto);
-        assert_eq!(retention_with_ram(None, Some(64)), Retention::Base);
-        assert_eq!(retention_with_ram(Some("default"), Some(64)), Retention::Default);
+        assert_eq!(parse_preload_no_depth_mode_with_ram(None, false, Some(64)), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode_with_ram(Some("all"), false, Some(64)), PreloadNoDepthMode::All);
+        assert_eq!(retention_with_ram(None, Some(64)), Retention::Default);
+        assert_eq!(retention_with_ram(Some("base"), Some(64)), Retention::Base);
         assert_eq!(retention_with_ram(None, Some(16)), Retention::Default);
         assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);

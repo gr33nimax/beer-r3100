@@ -288,8 +288,8 @@ mod tests {
 
     #[test]
     fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
-        // <= 8T (4C/8T): stay at BUILT (5); 12T -> 6; 14T -> 7; 16T+ -> 8.
-        assert_eq!(default_workers(8, 8), None);
+        // <= 8T (4C/8T): 6 (minimum above BUILT=5 so 4-way lighting/p11 splits stay active); 12T -> 6; 14T -> 7; 16T+ -> 8.
+        assert_eq!(default_workers(8, 8), Some(6));
         assert_eq!(default_workers(8, 12), Some(6));
         assert_eq!(default_workers(8, 14), Some(7));
         assert_eq!(default_workers(8, 16), Some(8));
@@ -304,9 +304,9 @@ mod tests {
         assert_eq!(resolve_workers(Some("4"), 8, 16), None);
         assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
         assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
-        assert_eq!(resolve_workers(Some("bad"), 8, 8), None);
+        assert_eq!(resolve_workers(Some("bad"), 8, 8), Some(6));
         assert_eq!(resolve_workers(None, 8, 12), Some(6));
-        assert_eq!(resolve_workers(None, 8, 8), None);
+        assert_eq!(resolve_workers(None, 8, 8), Some(6));
     }
 
     #[test]
@@ -4325,12 +4325,11 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 
 /// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
 ///
-/// On `<= 8T` (4C/8T) CPUs, stays at [`BUILT`] (`5`) so recording threads do not
-/// oversubscribe 4 physical cores and skip all added-slot array-move/thunk/
-/// `track_cell`/`shadow_view` overhead while keeping Dynamic LPT and splits.
-/// Scales up on `>= 12T` (`6` on 6C/12T, `7` on 14T, `8` on 8C/16T+).
+/// Uses `6` on `<= 12T` CPUs (`BUILT + 1`, so `place()` installs 4-way
+/// Lighting Split and Phase 11 Split instead of skipping `RUN_PHASES`),
+/// and scales up on `>= 14T` (`7` on 14T, `8` on 8C/16T+).
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
-    if most <= BUILT || logical_frame_threads <= 8 {
+    if most <= BUILT {
         return None;
     }
     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))

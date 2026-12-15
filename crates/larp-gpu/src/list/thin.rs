@@ -78,14 +78,14 @@ fn chunk() -> usize {
 const MOST_THREADS: usize = 32;
 
 /// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
-/// host device). Defaults ON on `> 8T` CPUs and OFF on `<= 8T` (4C/8T) CPUs
-/// where recording threads already saturate physical cores.
+/// host device). Defaults ON across all CPUs (paired with `threads() = 2` and
+/// `chunk = 1024` on `<= 8T` so recording threads offload DX12 translation).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        let default_on = std::thread::available_parallelism().map_or(8, |n| n.get()) > 8;
+        let default_on = true;
         let enabled = match asked.as_deref() {
             Some("0" | "off" | "false" | "no") => false,
             Some("1" | "on" | "true" | "yes" | "auto") => true,

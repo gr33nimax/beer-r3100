@@ -15,8 +15,8 @@ Measured on AMD Ryzen 3 3100 (4C/8T, Zen 2, 2+2 dual-CCX), 64 GiB DDR4, RTX 3060
 ### 1. CPU Threading, Dual-CCX Affinity & `<= 8T` Scheduling
 - **Zen 2 Dual-CCX placement** (`crates/larp-hle/src/modules/placement.rs`, `crates/larp-gpu/src/host.rs`): detects equal-sized L3 cache domains via `GetLogicalProcessorInformationEx` without setting `background_ecores_count() > 0` (preserving 2-worker `dstorage` CPU limits). Places background helpers (`dstorage store`, `larp-reaper`, `Mip`/`Ahead` streaming workers, relay helpers) onto the secondary CCX and sets `SetThreadIdealProcessor` for frame/GPU relay threads on the primary CCX.
 - **Allocator commit tuning** (`apps/larp/src/main.rs`): uses `MI_OPTION_PURGE_DELAY = 5000` and `MI_OPTION_PAGE_COMMIT_ON_DEMAND = 0` on `>= 32 GiB` hosts to avoid 200 ms `VirtualFree`/zero-page fault churn.
-- **Subrender & Thin-List overhead** (`apps/larp/src/subrender.rs`, `crates/larp-gpu/src/list/thin.rs`): skips extra subrender worker threads on `<= 8T` while keeping `fast_pop` and `a2_first` ON; defaults `LARP_DEFER_LISTS` OFF on `<= 8T` (uses 2 workers + `chunk=1024` + 8-entry MRU ref ring when opted in).
-- **Pipeline & Shadow workers** (`crates/larp-gpu/src/pipeline/make.rs`, `crates/larp-gpu/src/shadow.rs`): caps `in_world_requested_cap()` to `1` on `<= 8T` with foreground priority inheritance (`wait_for`) so `pso_wait_ms` never starves behind background threads; uses `1` `larp-wide` shadow worker on `<= 8T`; defaults `PreloadNoDepthMode::All`, `Retention::Base`, and `shed_dxil = false` on `>= 48 GiB` RAM.
+- **Subrender & Thin-List scheduling** (`apps/larp/src/subrender.rs`, `crates/larp-gpu/src/list/thin.rs`): keeps `6` subrender recording workers on `<= 12T` so 4-way Lighting Split and Phase 11 Split stay active while keeping `fast_pop` and `a2_first` ON; keeps `LARP_DEFER_LISTS` ON with `2` thin workers + `chunk=1024` + 8-entry MRU ref ring on `<= 8T` to overlap DX12 translation with game recording without core oversubscription.
+- **Pipeline & Shadow workers** (`crates/larp-gpu/src/pipeline/make.rs`, `crates/larp-gpu/src/shadow.rs`): caps `in_world_requested_cap()` to `1` on `<= 8T` with foreground priority inheritance (`wait_for`) so `pso_wait_ms` never starves behind background threads; uses `1` `larp-wide` shadow worker on `<= 8T`; keeps `PreloadNoDepthMode::Auto` / `Retention::Default` for fast ~38s warm boots while disabling `shed_dxil` on `>= 48 GiB` RAM.
 - **NVIDIA DXCache trim** (`crates/larp-gpu/src/drivercache.rs`): skips automatic DXCache working-set trimming on `>= 48 GiB` RAM.
 
 ### 2. Host Submission (`prep_ms`) Hot-Path Reduction
@@ -35,9 +35,9 @@ Measured on AMD Ryzen 3 3100 (4C/8T, Zen 2, 2+2 dual-CCX), 64 GiB DDR4, RTX 3060
 | Variable | Default on 8T / >=48 GiB | Description |
 | --- | --- | --- |
 | `LARP_BCPACK_RAM_CACHE_MB` | `8192` (`2048` on >=32 GiB, `0` below) | In-RAM BCPack cache budget in MiB |
-| `LARP_DEFER_LISTS` | `0` on `<= 8T` (`auto` = on for `> 8T`) | Deferred command-list recording |
+| `LARP_DEFER_LISTS` | `1` (2 workers on `<= 8T`) | Deferred command-list recording |
 | `LARP_THIN_CHUNK` | `1024` on `<= 8T` | Thin-list worker chunk size |
-| `LARP_SUBRENDER_WORKERS` | `0` (disabled) on `<= 8T` | Extra subrender workers |
+| `LARP_SUBRENDER_WORKERS` | `6` on `<= 12T` | Subrender recording threads (keeps splits active) |
 | `LARP_SUBRENDER_FAST_POP` | `1` | Fast subrender queue pop |
 | `LARP_SUBRENDER_A2_FIRST` | `1` | Prioritise secondary subrender pass |
 | `LARP_IN_WORLD_PIPELINE_WORKERS` | `1` on `<= 8T` | Background PSO compile workers in-world |
