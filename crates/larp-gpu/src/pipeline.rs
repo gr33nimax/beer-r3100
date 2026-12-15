@@ -109,14 +109,28 @@ pub(crate) fn kept() -> [u64; 4] {
     ]
 }
 
-/// Whether translated DXIL blobs are shed once warmup finishes (default on;
-/// `LARP_SHED_DXIL=0` disables). Ported from DarlingLucia `03ad2d8`.
+/// Whether translated DXIL blobs are shed once warmup finishes (`LARP_SHED_DXIL`).
+/// Defaults ON on <=32 GiB systems and OFF on >=48 GiB systems so late PSOs
+/// skip disk reloads.
+fn shed_dxil_enabled_from_ram(val: Option<&str>, ram_gib: Option<u64>) -> bool {
+    match val.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(ref s) if matches!(s.as_str(), "0" | "off" | "false" | "no") => false,
+        Some(ref s) if matches!(s.as_str(), "1" | "on" | "true" | "yes") => true,
+        _ => ram_gib.is_none_or(|gb| gb < 48),
+    }
+}
+#[cfg(test)]
 fn shed_dxil_enabled_from(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    shed_dxil_enabled_from_ram(val, None)
 }
 fn shed_dxil_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("LARP_SHED_DXIL").ok().as_deref()))
+    *ON.get_or_init(|| {
+        shed_dxil_enabled_from_ram(
+            std::env::var("LARP_SHED_DXIL").ok().as_deref(),
+            super::pipeline::make::total_ram_gib(),
+        )
+    })
 }
 /// Late pipelines can translate again if the entry disappeared after shedding.
 fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
@@ -1303,7 +1317,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
-mod make;
+pub(crate) mod make;
 mod manifest;
 
 pub use host::compiler_guard::with_offline_shader;
@@ -1629,6 +1643,8 @@ mod shed_tests {
     #[test]
     fn shed_dxil_flag_parser_defaults_on_and_accepts_off_values() {
         assert!(shed_dxil_enabled_from(None));
+        assert!(!shed_dxil_enabled_from_ram(None, Some(64)));
+        assert!(shed_dxil_enabled_from_ram(Some("1"), Some(64)));
         assert!(shed_dxil_enabled_from(Some("1")));
         assert!(shed_dxil_enabled_from(Some("true")));
         assert!(!shed_dxil_enabled_from(Some("0")));

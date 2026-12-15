@@ -71,9 +71,15 @@ enum PreloadNoDepthMode {
     Off,
 }
 
-fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
+fn parse_preload_no_depth_mode_with_ram(
+    val: Option<&str>,
+    on_wine: bool,
+    ram_gib: Option<u64>,
+) -> PreloadNoDepthMode {
     let default = if on_wine {
         PreloadNoDepthMode::Drawn
+    } else if ram_gib.is_some_and(|gb| gb >= 48) {
+        PreloadNoDepthMode::All
     } else {
         PreloadNoDepthMode::Auto
     };
@@ -102,11 +108,20 @@ fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDep
     }
 }
 
+#[cfg(test)]
+fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
+    parse_preload_no_depth_mode_with_ram(val, on_wine, None)
+}
+
 fn preload_no_depth_mode() -> PreloadNoDepthMode {
     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
+        let mode = parse_preload_no_depth_mode_with_ram(
+            env.as_deref(),
+            crate::host::on_wine(),
+            total_ram_gib(),
+        );
         tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
         mode
     })
@@ -149,7 +164,7 @@ fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
 // Tequila's optional broader retention, with the same physical and commit
 // safeguards as normal preloading. Quad variants are substantially more
 // expensive, so only the explicit "all" mode includes them.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Retention { Default, Base, All }
 
 fn retention(raw: &str) -> Retention {
@@ -157,6 +172,19 @@ fn retention(raw: &str) -> Retention {
         "base" => Retention::Base,
         "all" | "1" | "on" => Retention::All,
         _ => Retention::Default,
+    }
+}
+
+fn retention_with_ram(raw: Option<&str>, ram_gib: Option<u64>) -> Retention {
+    let trimmed = raw.map(str::trim).unwrap_or_default();
+    if trimmed.is_empty() {
+        if ram_gib.is_some_and(|gb| gb >= 48) {
+            Retention::Base
+        } else {
+            Retention::Default
+        }
+    } else {
+        retention(trimmed)
     }
 }
 
@@ -207,7 +235,10 @@ impl RetentionChecks {
 
 fn extra_retention(variant: bool) -> bool {
     static MODE: OnceLock<Retention> = OnceLock::new();
-    let mode = *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()));
+    let mode = *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").ok();
+        retention_with_ram(raw.as_deref(), total_ram_gib())
+    });
     if mode == Retention::Default || (variant && mode != Retention::All) {
         return false;
     }
@@ -376,6 +407,9 @@ pub(crate) struct Pending {
     dropped: Mutex<Option<(u64, u64, u64)>>,
     #[cfg(feature = "diagnostics")]
     evidence: DropEvidence,
+    /// Active worker index + 1 (`0` = none) currently making this pipeline,
+    /// for foreground `wait_for` priority inheritance.
+    active_worker: AtomicUsize,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -424,6 +458,7 @@ impl Pending {
             dropped: Mutex::new(None),
             #[cfg(feature = "diagnostics")]
             evidence: DropEvidence::default(),
+            active_worker: AtomicUsize::new(0),
             base: None,
         }
     }
@@ -445,6 +480,7 @@ impl Pending {
             dropped: Mutex::new(None),
             #[cfg(feature = "diagnostics")]
             evidence: DropEvidence::default(),
+            active_worker: AtomicUsize::new(0),
             base: Some(base.clone()),
         }
     }
@@ -1155,10 +1191,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let _waiter = DoneWaiter::enter();
+        boost_worker_making(p);
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         while p.made.get().is_none() {
+            boost_worker_making(p);
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -2711,19 +2749,25 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+fn explicit_in_world_cap() -> Option<usize> {
+    static EXPLICIT: OnceLock<Option<usize>> = OnceLock::new();
+    *EXPLICIT.get_or_init(|| {
+        std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.max(1))
+    })
+}
+
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 1 on 4C/8T,
+/// 2 on 6C/12T), overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         let default = (logical / 6).clamp(1, 3);
-        let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.max(1))
-            .unwrap_or(default);
+        let cap = explicit_in_world_cap().unwrap_or(default);
         tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
         cap
     })
@@ -2732,8 +2776,15 @@ fn in_world_worker_cap() -> usize {
 fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
+        if let Some(explicit) = explicit_in_world_cap() {
+            return explicit;
+        }
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        if logical <= 8 {
+            1
+        } else {
+            (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        }
     })
 }
 
@@ -2825,7 +2876,7 @@ fn memory_status() -> Option<MemoryStatusEx> {
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     memory_status().filter(|m| m.ull_total_phys > 0).map(|m| m.ull_total_phys >> 30)
 }
 
@@ -3124,12 +3175,67 @@ pub(super) fn bulk_building() -> bool {
     HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)
 }
 
+static WORKER_HANDLES: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+static WORKER_BOOSTED: [AtomicBool; 32] = [const { AtomicBool::new(false) }; 32];
+
+fn register_worker_handle(worker: usize) {
+    if worker >= WORKER_HANDLES.len() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+        let mut dup: HANDLE = std::ptr::null_mut();
+        // SAFETY: duplicates the current thread's real handle with same access; leaked for process lifetime.
+        let ok = unsafe {
+            let proc = GetCurrentProcess();
+            DuplicateHandle(proc, GetCurrentThread(), proc, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        if ok != 0 && !dup.is_null() {
+            WORKER_HANDLES[worker].store(dup as usize, Ordering::Release);
+        }
+    }
+}
+
+fn boost_worker_making(p: &Pending) {
+    if bulk_building() {
+        return;
+    }
+    let w = p.active_worker.load(Ordering::Acquire);
+    if w == 0 || w > WORKER_HANDLES.len() {
+        return;
+    }
+    let idx = w - 1;
+    let handle = WORKER_HANDLES[idx].load(Ordering::Acquire);
+    if handle == 0 {
+        return;
+    }
+    if !WORKER_BOOSTED[idx].swap(true, Ordering::AcqRel) {
+        #[cfg(windows)]
+        // SAFETY: `handle` is a duplicated thread handle kept open for the worker's lifetime.
+        unsafe {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+            let _ = SetThreadPriority(HANDLE(handle as *mut _), THREAD_PRIORITY_NORMAL);
+        }
+    }
+}
+
 /// Keeps a pipeline worker (or a blob writer, `super::blobs`) at
 /// `THREAD_PRIORITY_NORMAL` during bulk startup /
 /// loading builds (`bulk == true`) and `THREAD_PRIORITY_BELOW_NORMAL` during
 /// gameplay (`bulk == false`), avoiding redundant syscalls in steady state.
+/// Clears any temporary foreground `wait_for()` priority boost when returning.
 pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) {
-    if *current_bulk == Some(bulk) {
+    sync_worker_priority_for(usize::MAX, bulk, current_bulk);
+}
+
+fn sync_worker_priority_for(worker: usize, bulk: bool, current_bulk: &mut Option<bool>) {
+    let unboost = worker < WORKER_BOOSTED.len()
+        && IN_WAIT.load(Ordering::Relaxed) == 0
+        && WORKER_BOOSTED[worker].swap(false, Ordering::AcqRel);
+    if *current_bulk == Some(bulk) && !unboost {
         return;
     }
     *current_bulk = Some(bulk);
@@ -3377,11 +3483,12 @@ fn workers() -> bool {
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(move || {
                     crate::host::disable_thread_power_throttling();
+                    register_worker_handle(i);
                     // Its blobs wait for room in the writers' queue; a
                     // title thread's do not (`super::blobs::queue`).
                     super::blobs::waits_for_room();
                     let mut current_bulk = None;
-                    sync_worker_priority(bulk_building(), &mut current_bulk);
+                    sync_worker_priority_for(i, bulk_building(), &mut current_bulk);
                     loop {
                         if leaves(i, plan.steady, startup_active()) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
@@ -3389,7 +3496,7 @@ fn workers() -> bool {
                             return;
                         }
                         let bulk = bulk_building();
-                        sync_worker_priority(bulk, &mut current_bulk);
+                        sync_worker_priority_for(i, bulk, &mut current_bulk);
                         if !bulk {
                             sync_driver_compiler_priority(false);
                         }
@@ -3398,6 +3505,14 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
+                        struct ActiveGuard<'a>(&'a Pending);
+                        impl Drop for ActiveGuard<'_> {
+                            fn drop(&mut self) {
+                                self.0.active_worker.store(0, Ordering::Release);
+                            }
+                        }
+                        p.active_worker.store(i + 1, Ordering::Release);
+                        let _active = ActiveGuard(&p);
                         worker_makes(&p, asked, |p| p.make(prebind_on_worker));
                     }
                 });
@@ -4556,6 +4671,11 @@ mod tests {
     #[test]
     fn preload_no_depth_mode_parsing_and_ram_floors() {
         assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode_with_ram(None, false, Some(64)), PreloadNoDepthMode::All);
+        assert_eq!(parse_preload_no_depth_mode_with_ram(Some("auto"), false, Some(64)), PreloadNoDepthMode::Auto);
+        assert_eq!(retention_with_ram(None, Some(64)), Retention::Base);
+        assert_eq!(retention_with_ram(Some("default"), Some(64)), Retention::Default);
+        assert_eq!(retention_with_ram(None, Some(16)), Retention::Default);
         assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
         assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);

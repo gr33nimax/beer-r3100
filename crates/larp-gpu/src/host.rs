@@ -1711,14 +1711,27 @@ pub fn on_frame_thread(start: fn()) {
 }
 
 static ON_BACKGROUND_THREAD: OnceLock<fn(bool)> = OnceLock::new();
+static ON_RELAY_THREAD: OnceLock<fn()> = OnceLock::new();
 static FRAME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 // Scheduling and hitch counters adapted from recompdev/tequila v0.1.0
 // (GPL-3.0). Keep the callbacks here so the GPU crate stays independent of HLE.
 /// Sets what background worker threads call to bind (`true`) or unbind (`false`)
-/// onto non-frame cores (E-cores on Intel hybrid CPUs).
+/// onto non-frame cores (E-cores on Intel hybrid CPUs or secondary CCX on Zen 2).
 pub fn on_background_thread(bind: fn(bool)) {
     let _ = ON_BACKGROUND_THREAD.set(bind);
+}
+
+/// Sets what tightly coupled GPU submission/relay/land threads call on start
+/// to co-locate on the primary CCX cache domain (soft ideal-processor hint).
+pub fn on_relay_thread(hint: fn()) {
+    let _ = ON_RELAY_THREAD.set(hint);
+}
+
+pub(crate) fn relay_thread() {
+    if let Some(hint) = ON_RELAY_THREAD.get() {
+        hint();
+    }
 }
 
 /// Records the number of logical processors bound to title/frame threads.
@@ -2778,6 +2791,18 @@ const GPU_TWIN_SYNCED: u8 = 3;
 /// An open native list holds its allocator exclusively. Limit the number
 /// parked by title workers while waiting for a submission to take them.
 const MOST_PENDING_CLOSES: usize = 64;
+
+#[inline]
+fn pending_close_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if effective_frame_threads() <= 8 {
+            4
+        } else {
+            MOST_PENDING_CLOSES
+        }
+    })
+}
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -7105,6 +7130,7 @@ fn boost_mmcss_games() -> MmcssGuard {
 /// process ends it.
 fn lander() {
     frame_thread();
+    relay_thread();
     let _mmcss = boost_mmcss_games();
     loop {
         let landed = {
@@ -7128,6 +7154,7 @@ fn lander() {
 /// hold). It never ends; the process ends it.
 fn late_helper() {
     frame_thread();
+    relay_thread();
     loop {
         {
             let mut line = line();
@@ -7217,6 +7244,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    relay_thread();
     let _mmcss = boost_mmcss_games();
     let Some(host) = host() else {
         return;
@@ -7606,6 +7634,7 @@ fn late_line(frames: f64) {
 
 /// Appends `range` to the slot for `key` in `out`, creating the slot via
 /// `make` on first sight and deduplicating identical ranges within it.
+#[cfg(test)]
 fn push_declared_range<T>(
     out: &mut Vec<(T, Vec<(usize, usize)>)>,
     by_key: &mut FastMap<usize, usize>,
@@ -7631,13 +7660,18 @@ fn declared_writes(runs: &[&HostList], writes: &[(usize, usize)]) -> Vec<Declare
     let mut back: Vec<Declared> = Vec::new();
     let mut by_shadow: FastMap<usize, usize> = FastMap::default();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
-        push_declared_range(
-            &mut back,
-            &mut by_shadow,
-            std::sync::Arc::as_ptr(shadow) as usize,
-            || shadow.clone(),
-            (address, address + len),
-        );
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let range = (address, address + len);
+        if let Some(&idx) = by_shadow.get(&key) {
+            let ranges = &mut back[idx].1;
+            if ranges.len() > 8 || !ranges.contains(&range) {
+                ranges.push(range);
+            }
+        } else {
+            let idx = back.len();
+            by_shadow.insert(key, idx);
+            back.push((shadow.clone(), vec![range]));
+        }
     };
     let mut writes = writes.iter().copied().peekable();
     for (i, list) in runs.iter().enumerate() {
@@ -7655,6 +7689,12 @@ fn declared_writes(runs: &[&HostList], writes: &[(usize, usize)]) -> Vec<Declare
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(shadow, *address, *len);
             }
+        }
+    }
+    for (_, ranges) in &mut back {
+        if ranges.len() > 8 {
+            ranges.sort_unstable();
+            ranges.dedup();
         }
     }
     back
@@ -12552,9 +12592,10 @@ impl HostList {
         let can_park = self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
         #[cfg(feature = "diagnostics")]
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
+        let limit = pending_close_limit();
         if can_park
             && PENDING_CLOSES
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1))
                 .is_ok()
         {
             self.pending_close.store(true, Ordering::Release);
@@ -14327,6 +14368,7 @@ impl HostList {
         if self.has_dirty(DIRTY_CARD_CLOSED) {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -14360,10 +14402,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                            _ => None,
+                        })
+                    {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -14397,10 +14441,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
+                            _ => None,
+                        })
+                    {
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -14434,37 +14480,39 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if has_planned {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.mark_dirty(DIRTY_CARD_CLOSED);
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        batch.card_copies.push(CardCopy {
+                                            src: source.clone(),
+                                            from,
+                                            dst: shadow.clone(),
+                                            to,
+                                            len: (b - a) as u64,
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.mark_dirty(DIRTY_CARD_CLOSED);
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    batch.card_copies.push(CardCopy {
-                                        src: source.clone(),
-                                        from,
-                                        dst: shadow.clone(),
-                                        to,
-                                        len: (b - a) as u64,
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }

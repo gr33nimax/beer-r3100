@@ -656,8 +656,8 @@ pub(crate) fn relay_fetched(number: u64) {
 #[derive(Default)]
 struct Pending {
     list: Vec<(usize, usize)>,
-    set: std::collections::HashSet<(usize, usize)>,
-    closed: std::collections::HashSet<(usize, usize)>,
+    set: crate::host::FastSet<(usize, usize)>,
+    closed: crate::host::FastSet<(usize, usize)>,
 }
 
 impl Pending {
@@ -697,7 +697,7 @@ impl std::ops::Deref for Pending {
 }
 
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(crate::host::FastMap<(usize, usize), (u32, u64)>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -1432,7 +1432,8 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = (crate::host::effective_frame_threads() / 4).clamp(2, 6);
+        let logical = crate::host::effective_frame_threads();
+        let n = if logical <= 8 { 1 } else { (logical / 4).clamp(2, 6) };
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();

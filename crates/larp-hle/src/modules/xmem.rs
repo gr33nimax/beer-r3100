@@ -38,6 +38,21 @@ const MIB: usize = 1 << 20;
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// Committed bytes held by `larp`'s own host caches (`inflate_cache`, BCPack RAM cache)
+/// so `XMemGetWorkingSetStatistics` does not report layer caches as title memory exhaustion.
+static LAYER_CACHE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn add_layer_cache_bytes(bytes: usize) {
+    LAYER_CACHE_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn sub_layer_cache_bytes(bytes: usize) {
+    let n = bytes as u64;
+    let _ = LAYER_CACHE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(n))
+    });
+}
+
 /// The layout of every live `XMemAllocDefault` block, by the user pointer
 /// handed out: the trusted record a free is checked against (the header
 /// below the pointer is the title's to corrupt and proves nothing).
@@ -1646,9 +1661,10 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
+    let cache_bytes = usize::try_from(LAYER_CACHE_BYTES.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: counters.PagefileUsage.saturating_sub(cache_bytes),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };

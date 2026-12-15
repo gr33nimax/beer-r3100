@@ -34,7 +34,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use super::scratch::{RETAIN_CAP, Scratch};
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
@@ -62,10 +62,14 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
 /// Payloads up to this size are merged with their record header into one write.
+#[cfg(test)]
 const WRITE_MERGE_MAX: usize = 64 << 10;
 /// Maximum entries and payload bytes coalesced into one index write.
 const WRITE_BATCH_MAX: usize = 32;
 const WRITE_BATCH_BYTES: usize = 16 << 20;
+const RAM_CACHE_SHARDS: usize = 16;
+const RAM_CACHE_MAX_ENTRIES_PER_SHARD: usize = 16_384;
+const RAM_CACHE_MAX_ENTRY_BYTES: usize = 32 << 20;
 /// Records read per chunk when loading `index.bin` at startup (~64 KiB).
 const INDEX_CHUNK_RECORDS: usize = (64 << 10) / INDEX_RECORD;
 
@@ -227,6 +231,92 @@ struct Entry {
     bytes: Kept,
 }
 
+#[derive(Default)]
+struct RamShard {
+    used: usize,
+    order: VecDeque<Key>,
+    data: HashMap<Key, (Arc<Vec<u8>>, bool), BuildHasherDefault<KeyHasher>>,
+}
+
+impl RamShard {
+    fn get(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
+        let (val, used) = self.data.get_mut(key)?;
+        *used = true;
+        Some(val.clone())
+    }
+
+    fn insert(&mut self, key: Key, val: Arc<Vec<u8>>, budget: usize) {
+        let cost = val.capacity();
+        if budget == 0 || cost > budget || cost > RAM_CACHE_MAX_ENTRY_BYTES || self.data.contains_key(&key) {
+            return;
+        }
+        while self.used + cost > budget || self.order.len() >= RAM_CACHE_MAX_ENTRIES_PER_SHARD {
+            let Some(old) = self.order.pop_front() else {
+                return;
+            };
+            if let Some((_, referenced)) = self.data.get_mut(&old)
+                && std::mem::take(referenced)
+            {
+                self.order.push_back(old);
+                continue;
+            }
+            if let Some((old, _)) = self.data.remove(&old) {
+                let old_cap = old.capacity();
+                self.used -= old_cap;
+                crate::modules::xmem::sub_layer_cache_bytes(old_cap);
+            }
+        }
+        self.order.push_back(key);
+        self.used += cost;
+        crate::modules::xmem::add_layer_cache_bytes(cost);
+        self.data.insert(key, (val, false));
+    }
+}
+
+fn ram_cache_budget_per_shard() -> usize {
+    static PER_SHARD: OnceLock<usize> = OnceLock::new();
+    *PER_SHARD.get_or_init(|| {
+        let ram = super::total_ram_gib();
+        let default_mb = match ram {
+            Some(48..) => 8192usize,
+            Some(32..) => 2048usize,
+            _ => 0usize,
+        };
+        let cap_mb = ram
+            .and_then(|gb| gb.checked_mul(512))
+            .and_then(|mb| usize::try_from(mb).ok())
+            .unwrap_or(16384);
+        let mb = std::env::var("LARP_BCPACK_RAM_CACHE_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(default_mb)
+            .min(cap_mb);
+        tracing::info!(mb, "dstorage store: in-RAM decoded BCPack cache");
+        mb.saturating_mul(1 << 20) / RAM_CACHE_SHARDS
+    })
+}
+
+fn ram_shard(key: &Key) -> &'static Mutex<RamShard> {
+    static RAM_CACHE: OnceLock<[Mutex<RamShard>; RAM_CACHE_SHARDS]> = OnceLock::new();
+    let shards = RAM_CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+    &shards[key.shard() & (RAM_CACHE_SHARDS - 1)]
+}
+
+fn ram_cache_get(key: &Key) -> Option<Arc<Vec<u8>>> {
+    if ram_cache_budget_per_shard() == 0 {
+        return None;
+    }
+    ram_shard(key).lock().unwrap_or_else(|e| e.into_inner()).get(key)
+}
+
+fn ram_cache_put(key: Key, val: Arc<Vec<u8>>) {
+    let budget = ram_cache_budget_per_shard();
+    if budget == 0 || val.capacity() > RAM_CACHE_MAX_ENTRY_BYTES {
+        return;
+    }
+    ram_shard(&key).lock().unwrap_or_else(|e| e.into_inner()).insert(key, val, budget);
+}
+
 static STORE: OnceLock<Store> = OnceLock::new();
 
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
@@ -246,14 +336,28 @@ pub(crate) fn open(dir: PathBuf) {
     let Some(store) = STORE.get() else { return };
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
-        .spawn(move || match load(store, &dir) {
-            Ok(files) => {
-                store.state.store(READY, Release);
-                write(store, files);
+        .spawn(move || {
+            crate::modules::placement::bind_background_ecores(true);
+            // Put background SATA cache writes at lowest CPU + Windows Low I/O priority
+            // so DRAM-less SSD writes never stall foreground archive reads.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+                    THREAD_PRIORITY_LOWEST,
+                };
+                if SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN as i32) == 0 {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                }
             }
-            Err(error) => {
-                store.fail_startup();
-                tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
+            match load(store, &dir) {
+                Ok(files) => {
+                    store.state.store(READY, Release);
+                    write(store, files);
+                }
+                Err(error) => {
+                    store.fail_startup();
+                    tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
+                }
             }
         });
     if started.is_err() {
@@ -483,8 +587,15 @@ fn append_batch(
     index_buf.clear();
     index_buf.reserve(pending.len() * INDEX_RECORD);
     let mut committed: Vec<(Key, Loc)> = Vec::with_capacity(pending.len());
-    let mut next_data_end = files.data_end;
+    let batch_start = files.data_end;
+    let mut next_data_end = batch_start;
     let mut stored_bytes = 0u64;
+    let total_write_bytes: usize = pending
+        .iter()
+        .map(|e| RECORD_HEAD + e.path.len() + e.bytes.data.len())
+        .sum();
+    write_buf.clear();
+    write_buf.reserve(total_write_bytes.min(WRITE_BATCH_BYTES + (1 << 20)));
 
     for entry in pending {
         let bytes = &entry.bytes.data;
@@ -505,20 +616,11 @@ fn append_batch(
             len,
             crc: store.payload_crc(bytes),
         };
-        let merge = bytes.len() <= WRITE_MERGE_MAX;
-        write_buf.clear();
-        write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
         write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
         write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
         write_buf.extend_from_slice(&entry.key.0);
         write_buf.extend_from_slice(entry.path.as_bytes());
-        if merge {
-            write_buf.extend_from_slice(bytes);
-            write_all_at(&files.data, write_buf, loc.offset)?;
-        } else {
-            write_all_at(&files.data, write_buf, loc.offset)?;
-            write_all_at(&files.data, bytes, loc.offset + head_len as u64)?;
-        }
+        write_buf.extend_from_slice(bytes);
         let mut record = [0u8; INDEX_RECORD];
         record[..KEY].copy_from_slice(&entry.key.0);
         record[KEY..KEY + 8].copy_from_slice(&loc.offset.to_le_bytes());
@@ -533,6 +635,9 @@ fn append_batch(
         committed.push((entry.key, loc));
     }
 
+    if !committed.is_empty() && !write_buf.is_empty() {
+        write_all_at(&files.data, write_buf, batch_start)?;
+    }
     if write_buf.capacity() > RETAIN_CAP {
         *write_buf = Vec::new();
     }
@@ -750,16 +855,27 @@ thread_local! {
     static READER: RefCell<Reader> = const { RefCell::new(Reader::new()) };
 }
 
-/// A stored result read back: the thread-local scratch buffer returned on
-/// drop, and the slice of decoded bytes inside it.
-pub(crate) struct Stored {
-    record: Scratch,
-    start: usize,
+/// A stored result read back: either an in-RAM cache hit or a thread-local
+/// scratch buffer from `data.bin`.
+pub(crate) enum Stored {
+    Disk { record: Scratch, start: usize },
+    Ram(Arc<Vec<u8>>),
 }
 
 impl Stored {
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.record[self.start..]
+        match self {
+            Self::Disk { record, start } => &record[*start..],
+            Self::Ram(data) => data,
+        }
+    }
+
+    #[cfg(test)]
+    fn disk_record(&self) -> &Scratch {
+        match self {
+            Self::Disk { record, .. } => record,
+            Self::Ram(_) => panic!("expected disk record"),
+        }
     }
 }
 
@@ -773,22 +889,31 @@ enum Unread {
 /// Decoded bytes held for the writer; their room in its queue is given
 /// back when they are dropped.
 pub(crate) struct Kept {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
+    len: u64,
     store: &'static Store,
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        let n = self.data.len() as u64;
-        // Return the reservation only after freeing the payload. Another
-        // producer may claim the entire allowance immediately.
-        drop(std::mem::take(&mut self.data));
-        self.store.pending.fetch_sub(n, Relaxed);
+        self.data = Arc::new(Vec::new());
+        self.store.pending.fetch_sub(self.len, Relaxed);
     }
 }
 
 impl Store {
+    #[cfg(test)]
     fn keep(&'static self, bytes: &[u8]) -> Option<Kept> {
+        let mut data = Vec::new();
+        if data.try_reserve_exact(bytes.len()).is_err() {
+            self.dropped.fetch_add(1, Relaxed);
+            return None;
+        }
+        data.extend_from_slice(bytes);
+        self.keep_arc(Arc::new(data))
+    }
+
+    fn keep_arc(&'static self, data: Arc<Vec<u8>>) -> Option<Kept> {
         if !self.writing.load(Acquire) {
             return None;
         }
@@ -797,7 +922,7 @@ impl Store {
             return None;
         }
         // A rejected reservation must never consume another producer's room.
-        let n = bytes.len() as u64;
+        let n = data.len() as u64;
         let reserved = self.pending.fetch_update(Relaxed, Relaxed, |used| {
             used.checked_add(n).filter(|&total| total <= QUEUE_BYTES)
         });
@@ -805,28 +930,33 @@ impl Store {
             self.dropped.fetch_add(1, Relaxed);
             return None;
         }
-        // A disk cache is optional. A failed copy allocation must leave
-        // the decoded destination and all future reservations usable.
-        let mut data = Vec::new();
-        if data.try_reserve_exact(bytes.len()).is_err() {
-            self.pending.fetch_sub(n, Relaxed);
-            self.dropped.fetch_add(1, Relaxed);
-            return None;
-        }
-        data.extend_from_slice(bytes);
-        Some(Kept { data, store: self })
+        Some(Kept { data, len: n, store: self })
     }
 }
 
 impl Wanted<'_> {
     /// The stored result, checked, if there is one.
     pub(crate) fn get(&self) -> Option<Stored> {
+        if let Some(data) = ram_cache_get(&self.key) {
+            HITS.fetch_add(1, Relaxed);
+            HIT_BYTES.fetch_add(data.len() as u64, Relaxed);
+            return Some(Stored::Ram(data));
+        }
         let store = STORE.get()?;
         if store.state.load(Acquire) != READY {
             UNREADY.fetch_add(1, Relaxed);
             return None;
         }
-        self.get_from(store)
+        let stored = self.get_from(store)?;
+        if ram_cache_budget_per_shard() > 0 {
+            let mut copy = Vec::new();
+            let bytes = stored.bytes();
+            if bytes.len() <= RAM_CACHE_MAX_ENTRY_BYTES && copy.try_reserve_exact(bytes.len()).is_ok() {
+                copy.extend_from_slice(bytes);
+                ram_cache_put(self.key, Arc::new(copy));
+            }
+        }
+        Some(stored)
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
@@ -871,15 +1001,26 @@ impl Wanted<'_> {
             && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
             && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
         if ok {
-            Ok(Stored { record, start })
+            Ok(Stored::Disk { record, start })
         } else {
             Err(Unread::Bad)
         }
     }
 
-    /// A copy of `bytes` for the writer, if its queue has room for them.
+    /// Saves `bytes` into the in-RAM BCPack cache immediately and returns a `Kept`
+    /// handle for the background disk writer if its queue has room.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
-        STORE.get()?.keep(bytes)
+        let mut data = Vec::new();
+        if data.try_reserve_exact(bytes.len()).is_err() {
+            if let Some(store) = STORE.get() {
+                store.dropped.fetch_add(1, Relaxed);
+            }
+            return None;
+        }
+        data.extend_from_slice(bytes);
+        let arc = Arc::new(data);
+        ram_cache_put(self.key, arc.clone());
+        STORE.get()?.keep_arc(arc)
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to
@@ -1162,12 +1303,12 @@ mod tests {
         let first_ptr = {
             let s = w_normal.get_from(&store).expect("first read");
             assert_eq!(s.bytes(), normal.as_slice());
-            s.record.as_ptr() as usize
+            s.disk_record().as_ptr() as usize
         };
         let second_ptr = {
             let s = w_normal.get_from(&store).expect("second read");
             assert_eq!(s.bytes(), normal.as_slice());
-            s.record.as_ptr() as usize
+            s.disk_record().as_ptr() as usize
         };
         assert_eq!(first_ptr, second_ptr, "steady-state cache hits must reuse the scratch buffer");
 
@@ -1175,7 +1316,7 @@ mod tests {
         {
             let s = w_outlier.get_from(&store).expect("outlier read");
             assert_eq!(s.bytes(), outlier.as_slice());
-            assert!(s.record.len() > RETAIN_CAP);
+            assert!(s.disk_record().len() > RETAIN_CAP);
         }
         // An oversized record must not displace the normal buffer. Archive
         // reads can use that same allocation on the next miss.
@@ -1477,6 +1618,30 @@ mod tests {
             let got = w.get_from(&reloaded).expect("entry present");
             assert_eq!(got.bytes(), vec![(idx & 0xff) as u8; 64].as_slice());
         }
+    }
+
+    #[test]
+    fn ram_shard_clock_evicts_cold_entries_and_keeps_referenced_ones() {
+        let file = fake_file("G:\\data\\ram.rpf");
+        let k1 = make_entry(&file, 0x1000, &[1u8; 64]).key;
+        let k2 = make_entry(&file, 0x2000, &[2u8; 64]).key;
+        let k3 = make_entry(&file, 0x3000, &[3u8; 64]).key;
+
+        let mut shard = RamShard::default();
+        let v1 = Arc::new(Vec::with_capacity(64));
+        let v2 = Arc::new(Vec::with_capacity(64));
+        let v3 = Arc::new(Vec::with_capacity(64));
+
+        shard.insert(k1, v1, 128);
+        shard.insert(k2, v2, 128);
+        // Reference k1 so CLOCK gives it a second chance and evicts k2 first.
+        assert!(shard.get(&k1).is_some());
+
+        shard.insert(k3, v3, 128);
+        assert!(shard.used <= 128);
+        assert!(shard.get(&k1).is_some(), "hot entry should survive eviction");
+        assert!(shard.get(&k2).is_none(), "cold entry should be evicted");
+        assert!(shard.get(&k3).is_some(), "newly inserted entry must be cached");
     }
 
 }

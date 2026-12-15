@@ -1323,6 +1323,15 @@ pub(crate) fn start_texture_worker(name: &str) {
     if std::panic::catch_unwind(|| {
         larp_tracy::thread_name(name);
         crate::host::background_thread(true);
+        if crate::host::effective_frame_threads() <= 8 {
+            // SAFETY: lowers streaming worker priority on <=8T CPUs so it yields to frame threads.
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+        }
     }).is_err() {
         tracing::warn!("{name}: background worker setup panicked, continuing");
     }

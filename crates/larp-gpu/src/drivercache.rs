@@ -164,7 +164,11 @@ pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let value = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
-        let Some(schedule) = Schedule::parse(value.as_deref()) else {
+        let trimmed = value.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if trimmed.is_none() && crate::pipeline::make::total_ram_gib().is_some_and(|gb| gb >= 48) {
+            return;
+        }
+        let Some(schedule) = Schedule::parse(trimmed) else {
             return;
         };
         let adaptive = schedule.adaptive(larp_shader::emit::host_nvidia(), crate::host::on_wine());

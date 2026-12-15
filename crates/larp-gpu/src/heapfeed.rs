@@ -1985,10 +1985,11 @@ fn writers_done(generation: usize) {
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
-        } else if spins < 320 {
+        } else if spins < 80 {
             since.get_or_insert_with(std::time::Instant::now);
             std::thread::yield_now();
         } else {
+            since.get_or_insert_with(std::time::Instant::now);
             // Block so a lower-priority writer can finish (#266). Recheck
             // all active shards once the selected counter drains.
             if let Some(writing) = std::iter::once(&WRITING[generation])

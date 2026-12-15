@@ -60,7 +60,7 @@ struct Scratch<T> {
 // so burst capacity scales without WDDM creation/teardown stalls, and idle
 // excess arenas return cleanly to the card buffer heap. Overflow is detiled on
 // the requesting CPU worker, which already has the complete source data.
-const SCRATCH_ARENAS_MAX: usize = 4;
+const SCRATCH_ARENAS_MAX: usize = 8;
 const SCRATCH_ARENAS_TIGHT: usize = 3;
 const SCRATCH_IDLE_MS: u64 = 10_000;
 
@@ -379,7 +379,10 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
 // visual checks are complete, outside the manifest's LARP_ inputs.
 fn batch_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VODKA_BATCH_DETILE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        !std::env::var_os("VODKA_BATCH_DETILE")
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+    })
 }
 
 enum Command<'a, O, D> {

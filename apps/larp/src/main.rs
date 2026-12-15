@@ -59,15 +59,53 @@ unsafe extern "C" {
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
 }
 
-/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
-/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
-/// environment variable marks its option initialised and still wins.
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut mem = MemoryStatusEx {
+        dw_length: size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: valid initialized MEMORYSTATUSEX buffer.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ull_total_phys > 0)
+        .then_some(mem.ull_total_phys >> 30)
+}
+
+/// Sets mimalloc's defaults. On >=32 GiB RAM hosts, uses a relaxed 5 s purge
+/// delay and pre-commits segments so transient command/upload buffers don't
+/// churn `VirtualFree` and Windows zero-page faults every 200 ms.
 #[cfg(windows)]
 fn tune_allocator() {
+    let (purge_delay, commit_on_demand) = if total_ram_gib() >= Some(32) {
+        (5000, 0)
+    } else {
+        (200, 1)
+    };
     // SAFETY: writes mimalloc's option table for valid v3 option ids only.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
-        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, purge_delay);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, commit_on_demand);
     }
 }
 

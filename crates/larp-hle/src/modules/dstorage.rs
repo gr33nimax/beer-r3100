@@ -778,6 +778,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
     };
     let adaptive = auto && (burst || leading);
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
+    let keep_burst_below_normal = crate::modules::placement::effective_frame_threads() <= 8;
     let mut current = base;
     let _ = set_worker_priority(base, burst);
     let mut lanes = scheduler.lock();
@@ -810,7 +811,11 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
             }
         };
         drop(lanes);
-        let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal);
+        let priority = if burst && keep_burst_below_normal {
+            base
+        } else {
+            active_priority(base, burst, adaptive, job.boost, allow_above_normal)
+        };
         if priority != current && set_worker_priority(priority, burst) {
             current = priority;
         }
@@ -1211,11 +1216,14 @@ impl Request {
     }
 }
 
+static RAW_ADDR_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// A queued read request, holding a reference on its file source (if any) so
 /// releasing an `IDStorageFile` after enqueueing cannot free it while the
 /// request is still queued or running (larp #5461).
 struct QueuedRequest {
     request: Request,
+    has_raw_addr: bool,
 }
 
 impl QueuedRequest {
@@ -1223,7 +1231,11 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        let has_raw_addr = request.address_destination().is_some();
+        if has_raw_addr {
+            RAW_ADDR_IN_FLIGHT.fetch_add(1, Ordering::Release);
+        }
+        Self { request, has_raw_addr }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -1239,6 +1251,9 @@ impl QueuedRequest {
 impl Drop for QueuedRequest {
     fn drop(&mut self) {
         self.release_file();
+        if self.has_raw_addr {
+            RAW_ADDR_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -1255,6 +1270,9 @@ impl std::ops::Deref for QueuedRequest {
 /// allocator's question before it hands a released block out again
 /// (`larp_gpu::pager` `install`).
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    if RAW_ADDR_IN_FLIGHT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let Some(scheduler) = scheduler() else {
         return false;
     };

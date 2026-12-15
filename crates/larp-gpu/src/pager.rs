@@ -126,12 +126,20 @@ const MAX_RECLAIM_RETRIES: usize = 2;
 #[cfg(test)]
 static TEST_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
-fn warm_cap_for_headroom(headroom: Option<u64>) -> u64 {
+fn default_warm_cap_normal() -> u64 {
+    match crate::pipeline::make::total_ram_gib() {
+        Some(48..) => 2048 << 20,
+        Some(32..) => 1024 << 20,
+        _ => WARM_CAP_NORMAL,
+    }
+}
+
+fn warm_cap_for_headroom(headroom: Option<u64>, normal_cap: u64) -> u64 {
     match headroom {
-        None => WARM_CAP_NORMAL,
+        None => normal_cap,
         Some(h) if h < HEADROOM_CRITICAL => WARM_CAP_CRITICAL,
-        Some(h) if h < HEADROOM_LOW => WARM_CAP_LOW,
-        Some(_) => WARM_CAP_NORMAL,
+        Some(h) if h < HEADROOM_LOW => WARM_CAP_LOW.min(normal_cap),
+        Some(_) => normal_cap,
     }
 }
 
@@ -140,33 +148,33 @@ fn configured_warm_cap() -> u64 {
     *LIMIT.get_or_init(|| {
         std::env::var("LARP_ARENA_KEEP").ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(WARM_CAP_NORMAL, |mb| mb.saturating_mul(1 << 20))
+            .map_or_else(default_warm_cap_normal, |mb| mb.saturating_mul(1 << 20))
     })
 }
 
 /// Sample before acquiring either pager lock. Contenders reuse the last
 /// sample instead of waiting on a system query.
 fn cached_warm_cap() -> u64 {
+    let limit = configured_warm_cap();
     #[cfg(test)]
     {
         let headroom = TEST_HEADROOM.load(Relaxed);
         if headroom != u64::MAX {
-            return warm_cap_for_headroom(Some(headroom));
+            return warm_cap_for_headroom(Some(headroom), limit);
         }
     }
     if crate::heaps::low_ram() {
         return 0;
     }
-    let limit = configured_warm_cap();
     if let Ok(mut checked) = WARM_CAP_CACHE.try_lock() {
         let now = std::time::Instant::now();
         if checked.is_none_or(|last| now.saturating_duration_since(last) >= HEADROOM_REFRESH) {
-            let cap = warm_cap_for_headroom(crate::host::available_commit_headroom());
+            let cap = warm_cap_for_headroom(crate::host::available_commit_headroom(), limit);
             LAST_WARM_CAP.store(cap, Relaxed);
             *checked = Some(now);
         }
     }
-    LAST_WARM_CAP.load(Relaxed).min(limit)
+    LAST_WARM_CAP.load(Relaxed)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2557,13 +2565,19 @@ mod tests {
 
     #[test]
     fn warm_cap_scales_with_system_commit_headroom() {
-        assert_eq!(warm_cap_for_headroom(None), WARM_CAP_NORMAL);
-        assert_eq!(warm_cap_for_headroom(Some(16 << 30)), WARM_CAP_NORMAL);
-        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW)), WARM_CAP_NORMAL);
-        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW - 1)), WARM_CAP_LOW);
-        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL)), WARM_CAP_LOW);
-        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL - 1)), WARM_CAP_CRITICAL);
-        assert_eq!(warm_cap_for_headroom(Some(0)), WARM_CAP_CRITICAL);
+        assert_eq!(warm_cap_for_headroom(None, WARM_CAP_NORMAL), WARM_CAP_NORMAL);
+        assert_eq!(warm_cap_for_headroom(Some(16 << 30), WARM_CAP_NORMAL), WARM_CAP_NORMAL);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW), WARM_CAP_NORMAL), WARM_CAP_NORMAL);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW - 1), WARM_CAP_NORMAL), WARM_CAP_LOW);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL), WARM_CAP_NORMAL), WARM_CAP_LOW);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL - 1), WARM_CAP_NORMAL), WARM_CAP_CRITICAL);
+        assert_eq!(warm_cap_for_headroom(Some(0), WARM_CAP_NORMAL), WARM_CAP_CRITICAL);
+
+        // Configured LARP_ARENA_KEEP above 512 MiB is honored when headroom is healthy.
+        let large = 2048 << 20;
+        assert_eq!(warm_cap_for_headroom(Some(16 << 30), large), large);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW - 1), large), WARM_CAP_LOW);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL - 1), large), WARM_CAP_CRITICAL);
     }
 
     #[test]

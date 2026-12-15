@@ -757,11 +757,11 @@ pub(crate) struct State {
     /// source slots of a bundle's views in order, then the heap's key, to
     /// the first of the consecutive dynamic slots they were copied to.
     /// Emptied when the state's dynamic slots are given back (a reset).
-    bundle_cache: crate::host::FastMap<Vec<u32>, u32>,
+    bundle_cache: crate::host::FastMap<smallvec::SmallVec<[u32; 16]>, u32>,
     /// The dynamic slots bundles are cut from ([`State::bundle_run`]).
     bundle_slots: SingleSlots,
     /// A bundle's source slots, while it is bound.
-    bundle_scratch: Vec<u32>,
+    bundle_scratch: smallvec::SmallVec<[u32; 16]>,
     /// Bounded 2-way per-list cache of resolved read-only promoted stage bindings
     /// (`promoted_srvs`, `promoted_table_srvs`, `promoted_bundle`, `promoted_cbvs`),
     /// invalidated in O(1) on any epoch, write, texture-readiness, heap, or reset change.

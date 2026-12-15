@@ -306,66 +306,84 @@ fn journal_record_and_read_marked(
     };
     if let Some(s0) = single {
         let shard = s0 & (JOURNAL_SHARDS - 1);
-        let mut prevs: Vec<(usize, u64, u16)> = Vec::new();
+        thread_local! {
+            static PREVS_TLS: std::cell::RefCell<Vec<(usize, u64, u16)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let mut out = Vec::new();
-        {
-            let mut j = journal_shard_write(shard);
-            for &(page, mask) in pages {
-                let before = j.insert(page, now).unwrap_or(0);
-                if before != now {
-                    bump_region_epochs(page * PAGE, (page + 1) * PAGE);
+        PREVS_TLS.with(|cell| {
+            let mut prevs = cell.borrow_mut();
+            prevs.clear();
+            {
+                let mut j = journal_shard_write(shard);
+                for &(page, mask) in pages {
+                    let before = j.insert(page, now).unwrap_or(0);
+                    if before != now {
+                        bump_region_epochs(page * PAGE, (page + 1) * PAGE);
+                    }
+                    if d4k {
+                        prevs.push((page, before, mask));
+                    }
                 }
-                if d4k {
-                    prevs.push((page, before, mask));
+                if first < last {
+                    j.extend_noted(first, last, marks, &mut out);
                 }
             }
-            if first < last {
-                j.extend_noted(first, last, marks, &mut out);
+            if track_sub && !prevs.is_empty() {
+                let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
+                for &(page, before, mask) in prevs.iter() {
+                    record_sub_entry(&mut sub, page, now, before, mask);
+                }
+            } else if clear_sub && !prevs.is_empty() {
+                let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
+                for &(page, before, _) in prevs.iter() {
+                    promote_sub_whole(&mut sub, page, now, before);
+                }
             }
-        }
-        if track_sub && !prevs.is_empty() {
-            let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
-            for (page, before, mask) in prevs {
-                record_sub_entry(&mut sub, page, now, before, mask);
+            if prevs.capacity() > 4096 {
+                prevs.shrink_to(4096);
             }
-        } else if clear_sub && !prevs.is_empty() {
-            let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
-            for (page, before, _) in prevs {
-                promote_sub_whole(&mut sub, page, now, before);
-            }
-        }
+        });
         return out;
+    }
+    thread_local! {
+        static MULTI_PREVS_TLS: std::cell::RefCell<Vec<(usize, u64, u16)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut i = 0;
     while i < pages.len() {
         let stripe = pages[i].0 >> JOURNAL_PAGE_STRIPE_SHIFT;
         let shard = stripe & (JOURNAL_SHARDS - 1);
-        let mut prevs: Vec<(usize, u64, u16)> = Vec::new();
-        {
-            let mut j = journal_shard_write(shard);
-            while i < pages.len() && (pages[i].0 >> JOURNAL_PAGE_STRIPE_SHIFT) == stripe {
-                let (page, mask) = pages[i];
-                let before = j.insert(page, now).unwrap_or(0);
-                if before != now {
-                    bump_region_epochs(page * PAGE, (page + 1) * PAGE);
+        MULTI_PREVS_TLS.with(|cell| {
+            let mut prevs = cell.borrow_mut();
+            prevs.clear();
+            {
+                let mut j = journal_shard_write(shard);
+                while i < pages.len() && (pages[i].0 >> JOURNAL_PAGE_STRIPE_SHIFT) == stripe {
+                    let (page, mask) = pages[i];
+                    let before = j.insert(page, now).unwrap_or(0);
+                    if before != now {
+                        bump_region_epochs(page * PAGE, (page + 1) * PAGE);
+                    }
+                    if d4k {
+                        prevs.push((page, before, mask));
+                    }
+                    i += 1;
                 }
-                if d4k {
-                    prevs.push((page, before, mask));
+            }
+            if track_sub && !prevs.is_empty() {
+                let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
+                for &(page, before, mask) in prevs.iter() {
+                    record_sub_entry(&mut sub, page, now, before, mask);
                 }
-                i += 1;
+            } else if clear_sub && !prevs.is_empty() {
+                let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
+                for &(page, before, _) in prevs.iter() {
+                    promote_sub_whole(&mut sub, page, now, before);
+                }
             }
-        }
-        if track_sub && !prevs.is_empty() {
-            let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
-            for (page, before, mask) in prevs {
-                record_sub_entry(&mut sub, page, now, before, mask);
+            if prevs.capacity() > 4096 {
+                prevs.shrink_to(4096);
             }
-        } else if clear_sub && !prevs.is_empty() {
-            let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
-            for (page, before, _) in prevs {
-                promote_sub_whole(&mut sub, page, now, before);
-            }
-        }
+        });
     }
     if first < last {
         journal_read_range_marked(first, last, marks)

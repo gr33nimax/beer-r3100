@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
-const MAX_ENTRIES: usize = 4096;
-const MAX_RECORD_BYTES: usize = 4 * MIB;
+const MAX_ENTRIES: usize = 16_384;
+const MAX_RECORD_BYTES: usize = 16 * MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -59,18 +59,22 @@ impl Shard {
                 continue;
             }
             if let Some((old, _)) = self.data.remove(&old) {
-                self.used -= old.capacity();
+                let old_cap = old.capacity();
+                self.used -= old_cap;
+                crate::modules::xmem::sub_layer_cache_bytes(old_cap);
             }
         }
         self.order.push_back(key);
         self.used += cost;
+        crate::modules::xmem::add_layer_cache_bytes(cost);
         self.data.insert(key, (value, false));
     }
 }
 
 fn budget_mb(ram: Option<u64>) -> usize {
     match ram {
-        Some(48..) => 768,
+        Some(48..) => 4096,
+        Some(32..) => 2048,
         Some(24..) => 512,
         Some(15..) => 192,
         _ => 0,
@@ -88,7 +92,7 @@ fn budget() -> usize {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
-            .min(2048);
+            .min(16384);
         tracing::info!(mb, "dstorage: decoded zlib working set");
         mb * MIB / SHARDS
     })

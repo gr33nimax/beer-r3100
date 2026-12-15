@@ -44,13 +44,21 @@ fn min_weight() -> u64 {
 const MAX_TRIES: usize = 4;
 
 /// The switch's value, read once.
+/// Defaults to `LIVE` on `> 8T` CPUs and `OFF` on `<= 8T` (4C/8T) CPUs where
+/// GPU wait is already near zero and splitting doubles per-submission prep cost.
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
+        let default = if crate::host::effective_frame_threads() <= 8 {
+            OFF
+        } else {
+            LIVE
+        };
         let m = match std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "0" | "off" => OFF,
+            "0" | "off" | "false" => OFF,
+            "1" | "on" | "true" => LIVE,
             "report" => REPORT,
-            _ => LIVE,
+            _ => default,
         };
         if m != OFF {
             FIRST_FRAME.store(crate::frame::current(), Relaxed);

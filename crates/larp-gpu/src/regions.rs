@@ -672,6 +672,34 @@ impl<const INLINE: usize> RangeSnapshot<INLINE> {
         Some(hit)
     }
 
+    /// Whether `[at, end)` overlaps any published range, or `None` on concurrent
+    /// publish or overflow.
+    #[inline]
+    fn overlaps_range(&self, at: usize, end: usize) -> Option<bool> {
+        let s1 = self.seq.load(Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let count = self.count.load(Relaxed);
+        if count > INLINE {
+            return None;
+        }
+        let mut hit = false;
+        for i in 0..count {
+            let b = self.slots[i].0.load(Relaxed);
+            let e = self.slots[i].1.load(Relaxed);
+            if b < end && at < e {
+                hit = true;
+                break;
+            }
+        }
+        fence(Acquire);
+        if self.seq.load(Acquire) != s1 {
+            return None;
+        }
+        Some(hit)
+    }
+
     /// Copies the published ranges as `(u64, u64)`, or `None` on overflow /
     /// concurrent publish.
     fn copy_u64(&self) -> Option<Vec<(u64, u64)>> {
@@ -704,6 +732,9 @@ static EXEC_READ_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 /// Lock-free snapshot of merged [`GRAPHICS_HEAP`] address runs.
 static GRAPHICS_HEAP_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 
+/// Lock-free snapshot of [`WC_HEAPS`] reservations.
+static WC_HEAPS_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
+
 /// The write-combined heap's reservations.
 static WC_HEAPS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 /// Whether [`WC_HEAPS`] holds any range.
@@ -716,6 +747,9 @@ pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if let Some(hit) = WC_HEAPS_FAST.contains_range(at, end, false) {
+        return hit;
+    }
     WC_HEAPS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -729,6 +763,9 @@ pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if let Some(hit) = WC_HEAPS_FAST.overlaps_range(at, end) {
+        return hit;
+    }
     WC_HEAPS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -770,6 +807,8 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
         return;
     }
     heaps.push((base, len));
+    let snapshot: Vec<(usize, usize)> = heaps.iter().map(|&(b, n)| (b, b.saturating_add(n))).collect();
+    WC_HEAPS_FAST.publish(Some(&snapshot));
     ANY_WC_HEAP.store(true, Relaxed);
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -784,6 +823,9 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
 /// are allocated from them.
 const GPU_COHERENT: u32 = 0x2_0000;
 
+/// Lock-free snapshot of [`COHERENT`] reservations.
+static COHERENT_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
+
 /// The reservations whose protection carries [`GPU_COHERENT`].
 static COHERENT: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 /// Whether [`COHERENT`] holds any range.
@@ -796,6 +838,9 @@ pub(crate) fn in_coherent(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if let Some(hit) = COHERENT_FAST.contains_range(at, end, false) {
+        return hit;
+    }
     COHERENT
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -814,6 +859,8 @@ fn coherent(base: usize, len: usize, protect: u32) {
         return;
     }
     all.push((base, len));
+    let snapshot: Vec<(usize, usize)> = all.iter().map(|&(b, n)| (b, b.saturating_add(n))).collect();
+    COHERENT_FAST.publish(Some(&snapshot));
     ANY_COHERENT.store(true, Relaxed);
 }
 

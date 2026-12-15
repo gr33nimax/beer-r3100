@@ -55,12 +55,22 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads (384:
-/// the best of 128, 384, 1024 and 4096 at a heavy spot).
+/// Default words after which a stream is handed to the translating threads.
 const CHUNK: usize = 384;
 
 fn chunk() -> usize {
-    CHUNK
+    static WORDS: OnceLock<usize> = OnceLock::new();
+    *WORDS.get_or_init(|| {
+        if let Some(n) = std::env::var("LARP_THIN_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 64)
+        {
+            return n.min(16 * CHUNK);
+        }
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        if cpus <= 8 { 1024 } else { CHUNK }
+    })
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -68,16 +78,18 @@ fn chunk() -> usize {
 const MOST_THREADS: usize = 32;
 
 /// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
-/// host device).
+/// host device). Defaults ON on `> 8T` CPUs and OFF on `<= 8T` (4C/8T) CPUs
+/// where recording threads already saturate physical cores.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
+        let default_on = std::thread::available_parallelism().map_or(8, |n| n.get()) > 8;
         let enabled = match asked.as_deref() {
             Some("0" | "off" | "false" | "no") => false,
-            _ => true,
+            Some("1" | "on" | "true" | "yes" | "auto") => true,
+            _ => default_on,
         };
         if !enabled {
             return false;
@@ -186,9 +198,10 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// Recent objects retained for this recording (8-entry ring avoids
+    /// redundant cross-CCX COM `AddRef`/`Release` atomics on alternating binds).
+    recent_refs: [usize; 8],
+    recent_pos: u8,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -212,13 +225,14 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if self.recent_refs.contains(&addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.recent_refs[self.recent_pos as usize & 7] = addr;
+        self.recent_pos = self.recent_pos.wrapping_add(1);
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -238,7 +252,8 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
+        self.recent_refs = [0; 8];
+        self.recent_pos = 0;
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -366,7 +381,7 @@ static WORDS: Mutex<Pool> = Mutex::new(Pool::new());
 /// `chunk() + 256` words (5 KiB), so 1,024 of them are 5 MiB. Without a
 /// ceiling in bytes, 1,024 streams grown to `16 * CHUNK` words would be kept
 /// for good (48 MiB).
-const POOL_BYTES: usize = 8 << 20;
+const POOL_BYTES: usize = 16 << 20;
 
 /// Streams kept to use again, at most 1,024 and [`POOL_BYTES`].
 struct Pool {
@@ -1323,7 +1338,7 @@ fn threads() -> usize {
     // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
     // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
     // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    if cpus <= 8 { 2 } else { (cpus / 2).clamp(2, 8) }
 }
 
 #[cfg(test)]

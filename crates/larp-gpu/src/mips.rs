@@ -474,7 +474,7 @@ const POOL_MIN_SHIFT: u32 = 12;
 /// The classes, 4 KiB to 2 GiB; a larger buffer is not pooled.
 const POOL_CLASSES: usize = 20;
 /// The most bytes the pool keeps for later buffers.
-const POOL_BYTES: usize = 128 << 20;
+const POOL_BYTES: usize = 256 << 20;
 
 /// The class of a buffer of `len` bytes and its block's size; None past
 /// the largest.
@@ -1429,7 +1429,11 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
 }
 
 fn burst_workers(cpus: usize) -> usize {
-    (cpus / 2).saturating_sub(1).min(3)
+    if cpus <= 8 {
+        (cpus / 4).min(2)
+    } else {
+        (cpus / 2).saturating_sub(1).min(3)
+    }
 }
 
 #[test]
@@ -1437,7 +1441,7 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
     assert_eq!(burst_workers(1), 0);
     assert_eq!(burst_workers(2), 0);
     assert_eq!(burst_workers(4), 1);
-    assert_eq!(burst_workers(6), 2);
+    assert_eq!(burst_workers(8), 2);
     assert_eq!(burst_workers(12), 3);
     assert_eq!(burst_workers(64), 3);
 }
@@ -1760,6 +1764,16 @@ impl<T: Send + 'static> Ahead<T> {
         let (to, from) = mpsc::sync_channel::<T>(most);
         let run = move || {
             larp_tracy::thread_name(name);
+            crate::host::background_thread(true);
+            if crate::host::effective_frame_threads() <= 8 {
+                // SAFETY: sets this background worker's priority to below normal.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+            }
             let mut panics = 0u64;
             while let Ok(thing) = from.recv() {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
@@ -2644,7 +2658,13 @@ impl Store {
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    cap.unwrap_or_else(|| {
+        if target >= 9 << 30 {
+            (target / 7).clamp(128 << 20, 1536 << 20)
+        } else {
+            (target / 24).clamp(128 << 20, 512 << 20)
+        }
+    })
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -3179,8 +3199,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 }
 
 /// Staged snapshots may use at most an eighth of the measured free RAM
-/// or commit headroom, whichever is lower, up to 256 MiB.
-const STAGED_MAX: u64 = 256 << 20;
+/// or commit headroom, whichever is lower, up to 512 MiB.
+const STAGED_MAX: u64 = 512 << 20;
 static STAGED: AtomicUsize = AtomicUsize::new(0);
 
 fn staged_cap() -> usize {
@@ -4377,7 +4397,9 @@ mod kept_limit_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        assert_eq!(kept_limit(9 << 30, None), (9 << 30) / 7);
+        assert_eq!(kept_limit(11 << 30, None), 1536 << 20);
+        assert_eq!(kept_limit(u64::MAX, None), 1536 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
     }

@@ -177,14 +177,14 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
 /// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
 /// unioned and disable `fast` placement. Pick the lowest-numbered domain only
 /// when it can provide all console processors; otherwise preserve the union.
-fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+fn largest_cache_domains(caches: &[(u64, u64)], fast: u64) -> Vec<u64> {
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
         .map(|(size, _)| *size)
         .max();
     let Some(largest) = largest else {
-        return 0;
+        return Vec::new();
     };
     let mut masks: Vec<u64> = caches
         .iter()
@@ -194,6 +194,11 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    masks
+}
+
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    let masks = largest_cache_domains(caches, fast);
     if masks.len() > 1
         && let Some(mask) = masks
             .iter()
@@ -210,7 +215,7 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
 /// span multiple CCDs; otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better() -> Option<(u64, u64)> {
+fn better() -> Option<(u64, u64, Vec<u64>)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -225,10 +230,11 @@ fn better() -> Option<(u64, u64)> {
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
         .collect();
+    let domains = largest_cache_domains(&caches, fast);
     let under = largest_cache_mask(&caches, fast);
     let preferred = if under & fast != 0 { under & fast } else { fast };
     // A second equal-class cache domain is not an efficiency core.
-    Some((preferred, fast))
+    Some((preferred, fast, domains))
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -266,15 +272,21 @@ pub fn start() {
     if let Some(mask) = bound_to() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
-        if background_ecores_mask().is_some() {
-            larp_gpu::on_background_thread(bind_background_ecores);
-        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
+    }
+    if background_affinity_mask().is_some() {
+        larp_gpu::on_background_thread(bind_background_ecores);
+    }
+    if PRIMARY_CCX_MASK.load(Relaxed) != 0 {
+        larp_gpu::on_relay_thread(prefer_primary_ccx);
     }
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
+static BG_CCX_MASK: AtomicU64 = AtomicU64::new(0);
+static PRIMARY_CCX_MASK: AtomicU64 = AtomicU64::new(0);
+
 fn spare_cores(allowed: u64, fast: u64) -> u64 {
     let slow = allowed & !fast;
     if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
@@ -290,6 +302,17 @@ fn background_ecores_enabled() -> bool {
     })
 }
 
+fn background_ccx_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        background_ecores_enabled()
+            && !matches!(
+                std::env::var("LARP_BG_CCX").ok().as_deref().map(str::trim),
+                Some("0" | "off" | "false" | "OFF" | "FALSE")
+            )
+    })
+}
+
 fn background_ecores_mask() -> Option<usize> {
     if !background_ecores_enabled() {
         return None;
@@ -302,16 +325,43 @@ fn background_ecores_mask() -> Option<usize> {
     }
 }
 
+/// Mask used to quarantine background workers: hybrid E-cores first, else the
+/// secondary L3 CCX domain on homogeneous multi-CCX CPUs (e.g. Zen 2 Ryzen 3 3100).
+fn background_affinity_mask() -> Option<usize> {
+    if let Some(mask) = background_ecores_mask() {
+        return Some(mask);
+    }
+    if !background_ccx_enabled() {
+        return None;
+    }
+    let ccx = BG_CCX_MASK.load(Relaxed);
+    (ccx != 0).then_some(ccx as usize)
+}
+
 /// Number of background E-cores available for offload (0 when disabled or non-hybrid).
+/// Intentionally excludes homogeneous Zen 2 CCX splits so `dstorage` does not
+/// inflate primary decompression worker count beyond 2 on 4C/8T CPUs.
 pub(crate) fn background_ecores_count() -> usize {
     background_ecores_mask().map_or(0, |m| m.count_ones() as usize)
 }
 
+/// Soft ideal-processor hint keeping tightly coupled GPU relay/land helpers
+/// inside CCX0's L3 cache without preventing spillover onto idle cores.
+pub(crate) fn prefer_primary_ccx() {
+    let primary = PRIMARY_CCX_MASK.load(Relaxed);
+    if primary == 0 {
+        return;
+    }
+    let ideal = primary.trailing_zeros();
+    let set = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32);
+    let _ = set(current_thread(), ideal);
+}
+
 /// Binds (`ecores_only = true`) or unbinds (`false`) the current background worker
-/// thread onto non-frame E-cores so background decompression/compiles never preempt
-/// P-core title/render threads on hybrid CPUs (e.g. i5-14600KF 6P+8E).
+/// thread onto non-frame E-cores (or secondary CCX on multi-CCX CPUs) so background
+/// decompression/compiles never thrash primary L3 / render threads.
 pub(crate) fn bind_background_ecores(ecores_only: bool) {
-    let Some(bg_mask) = background_ecores_mask() else { return };
+    let Some(bg_mask) = background_affinity_mask() else { return };
     // Restore the worker's original affinity on bulk loads. Its inherited
     // mask may be narrower than the process-wide mask.
     thread_local! { static OLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -326,10 +376,11 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
     OLD.set(if ecores_only { old } else { 0 });
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ecores_only && !LOGGED.swap(true, Relaxed) {
+        let kind = if background_ecores_mask().is_some() { "E-cores (LARP_BG_ECORES=1)" } else { "secondary L3 CCX (LARP_BG_CCX=1)" };
         tracing::info!(
-            ecores = listed(bg_mask as u64),
+            mask = listed(bg_mask as u64),
             count = bg_mask.count_ones(),
-            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
+            "thread placement: background decompression & in-world pipeline workers isolated to {kind}"
         );
     }
 }
@@ -343,6 +394,15 @@ fn bound_to() -> Option<usize> {
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
+fn ccx_split_for_domains(domains: &[u64], allowed: u64) -> Option<(u64, u64)> {
+    let active: Vec<u64> = domains.iter().map(|&d| d & allowed).filter(|&d| d != 0).collect();
+    if active.len() >= 2 {
+        Some((active[0], active[active.len() - 1]))
+    } else {
+        None
+    }
+}
+
 fn chosen() -> Option<usize> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
@@ -351,17 +411,28 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some((better, fast)) = better() else {
+    let Some((better, fast, domains)) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
     // (Inside what the process was started with.)
     let wanted = better & allowed as u64;
     if wanted == 0 || wanted == allowed as u64 {
-        tracing::info!(
-            processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
-        );
+        if let Some((primary_ccx, bg_ccx)) = ccx_split_for_domains(&domains, allowed as u64) {
+            PRIMARY_CCX_MASK.store(primary_ccx, Relaxed);
+            BG_CCX_MASK.store(bg_ccx, Relaxed);
+            tracing::info!(
+                processors = listed(allowed as u64),
+                primary_ccx = listed(primary_ccx),
+                background_ccx = listed(bg_ccx),
+                "thread placement: multi-CCX L3 topology detected; background workers isolated to CCX1"
+            );
+        } else {
+            tracing::info!(
+                processors = listed(allowed as u64),
+                "thread placement: the host's cores are all alike to the process; nothing is bound"
+            );
+        }
         return None;
     }
     BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
