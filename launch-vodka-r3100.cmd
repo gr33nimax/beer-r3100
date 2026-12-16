@@ -30,6 +30,7 @@ if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1920x1080"
 if not defined LARP_MIP_BIAS set "LARP_MIP_BIAS=auto"
 if not defined LARP_SL_BUFFERS set "LARP_SL_BUFFERS=3"
 if not defined LARP_NO_MODS set "LARP_NO_MODS=0"
+if not defined MIMALLOC_ALLOW_LARGE_OS_PAGES set "MIMALLOC_ALLOW_LARGE_OS_PAGES=1"
 if not defined LARP_LOG_FILE set "LARP_LOG_FILE=%LOCALAPPDATA%\larp\vodka-r3100-last-run.log"
 
 pushd "%RELEASE_DIR%"

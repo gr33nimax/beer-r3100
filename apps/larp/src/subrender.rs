@@ -2703,6 +2703,19 @@ fn rt_phase_boost_enabled() -> bool {
     })
 }
 
+fn heavy_phase_boost_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_HEAVY_PHASE_BOOST").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true" | "ON" | "TRUE") => true,
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO") => false,
+            _ => larp_hle::modules::placement::effective_frame_threads() <= 8,
+        };
+        tracing::info!("perf: critical-path priority boost for heavy phases (LARP_HEAVY_PHASE_BOOST) on={on}");
+        on
+    })
+}
+
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -4188,10 +4201,11 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let (light_part, p11_part) = split_part_bits(kind);
     let is_lighting = light_kind != 0;
     let rt_boost = is_rt_bvh && rt_phase_boost_enabled();
+    let heavy_boost = (p11_kind != 0 || matches!(prof_pid, 25 | 76)) && heavy_phase_boost_enabled();
     // The tier of the set this part belongs to, fixed when the set was injected.
     let tier = if light_part != 0 { LIGHT_TIER.load(Ordering::Acquire) } else { 0 };
     let is_4way = tier == 4;
-    let prev_prio = if rt_boost || (is_lighting && lighting_boost_enabled() && light_kind != 3) {
+    let prev_prio = if rt_boost || heavy_boost || (is_lighting && lighting_boost_enabled() && light_kind != 3) {
         boost_current_thread_priority()
     } else {
         None
@@ -4340,7 +4354,8 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     let want_p11_split = p11_split_enabled();
     let want_light_boost = lighting_boost_enabled();
     let want_rt_boost = rt_phase_boost_enabled();
-    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled() || phase_prof_enabled();
+    let want_heavy_boost = heavy_phase_boost_enabled();
+    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || want_heavy_boost || lighting_prof_enabled() || phase_prof_enabled();
     if !want_exec {
         tracing::info!("subrender LPT/splits: all features disabled by environment");
         return;
@@ -4409,6 +4424,22 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
 
         // 3. Phase splitting prerequisites: `run_phases` detour, `lpt_exec_task`
         //    hook, known title TLS index, and byte-verified `safe_free_phase`.
+        //    When running at the built worker count (e.g. `LARP_SUBRENDER_WORKERS=5`),
+        //    `place()` was skipped so install `run_phases` here to keep splits active.
+        if (want_light_split || want_p11_split) && exec_ok && tls_ok && RUN_PHASES.load(Ordering::Acquire) == 0 {
+            let rvas = [s.run_phases as u32];
+            if let Some(Some(end)) = larp_loader::function_ends(base, &rvas).first().copied() {
+                match larp_loader::detour_found(
+                    base + s.run_phases,
+                    base + end as usize,
+                    run_phases as *const () as usize,
+                    &RUN_PHASES,
+                ) {
+                    Ok(()) => tracing::info!("subrender splits: installed fallback run_phases detour for workers={threads}"),
+                    Err(e) => tracing::warn!("subrender splits: fallback run_phases detour failed: {e}"),
+                }
+            }
+        }
         let splits_eligible = exec_ok && tls_ok && RUN_PHASES.load(Ordering::Acquire) != 0;
         let free_ok = if splits_eligible && (want_light_split || want_p11_split) {
             match verify_byte_checks(base, &FREE_PHASE_CHECKS) {
