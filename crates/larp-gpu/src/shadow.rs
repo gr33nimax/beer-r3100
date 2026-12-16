@@ -2812,79 +2812,92 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.owned {
+        self.writing_batch(&[(address, len)]);
+    }
+
+    /// Batched [`Shadow::writing`] for consecutive ranges on the same shadow copy,
+    /// amortizing `pending`, `flights`, `before`, and `SNAPS` lock acquisitions.
+    pub(crate) fn writing_batch(&self, ranges: &[(usize, usize)]) {
+        if self.owned || ranges.is_empty() {
             return;
         }
-        if self.mapped {
-            MAPPED[3].fetch_add(1, Ordering::Relaxed);
-        }
-        let range = (address, address + len);
+        let prepared = PREPARED.load(Ordering::Relaxed);
         let mut pending = locked(&self.pending, 2);
-        #[cfg(feature = "diagnostics")]
-        {
-            SNAP_STATS[0].fetch_add(1, Ordering::Relaxed);
-            SNAP_STATS[1].fetch_add(pending.len() as u64, Ordering::Relaxed);
-        }
-        // Counted for this submission (once), whether or not an earlier one
-        // still holds the range (the copy-back runs on its own thread).
+        let mut has_new_pending = false;
+        let mut touched_cpu = false;
+        let mut total_taken = 0usize;
+        let mut batch_parts: Vec<(usize, usize)> = Vec::new();
         {
             let mut flights = locked(&self.flights, 3);
-            #[cfg(feature = "diagnostics")]
-            SNAP_STATS[11].fetch_add(flights.0.len() as u64, Ordering::Relaxed);
-            flights.declare(range, PREPARED.load(Ordering::Relaxed));
-        }
-        // Dispatches declare the same ranges thousands of times. A range
-        // declared closed only (`closing`) has no snapshot yet: it gets one
-        // now, as a range shaders write.
-        if pending.contains(&range) {
-            if !pending.closed(&range) || self.card.is_some() {
-                return;
-            }
-            pending.closed.remove(&range);
-        }
-        // In the card's memory: no snapshot. What shaders wrote is found on
-        // the card (`Host::card_before` reads the declared ranges from the
-        // lists).
-        if self.card.is_some() {
-            pending.push(range);
-            self.has_pending.store(true, Ordering::Release);
-            return;
-        }
-        // The parts no declared range holds yet: their bytes are taken now,
-        // just after the range's refresh (a part declared earlier has not
-        // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
-            }
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
+            for &(address, len) in ranges {
+                if self.mapped {
+                    MAPPED[3].fetch_add(1, Ordering::Relaxed);
+                }
+                let range = (address, address + len);
+                #[cfg(feature = "diagnostics")]
+                {
+                    SNAP_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    SNAP_STATS[1].fetch_add(pending.len() as u64, Ordering::Relaxed);
+                    SNAP_STATS[11].fetch_add(flights.0.len() as u64, Ordering::Relaxed);
+                }
+                flights.declare(range, prepared);
+                if pending.contains(&range) {
+                    if !pending.closed(&range) || self.card.is_some() {
+                        continue;
+                    }
+                    pending.closed.remove(&range);
+                }
+                if self.card.is_some() {
+                    pending.push(range);
+                    has_new_pending = true;
                     continue;
                 }
-                if from < a {
-                    rest.push((from, a));
+                let mut parts = vec![self.inside(address, len)];
+                for &(a, e) in pending.iter() {
+                    if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
+                        continue;
+                    }
+                    let (a, e) = self.inside(a, e - a);
+                    let mut rest = Vec::with_capacity(parts.len() + 1);
+                    for (from, to) in parts {
+                        if e <= from || a >= to {
+                            rest.push((from, to));
+                            continue;
+                        }
+                        if from < a {
+                            rest.push((from, a));
+                        }
+                        if e < to {
+                            rest.push((e, to));
+                        }
+                    }
+                    parts = rest;
+                    if parts.is_empty() {
+                        break;
+                    }
                 }
-                if e < to {
-                    rest.push((e, to));
+                pending.push(range);
+                has_new_pending = true;
+                touched_cpu = true;
+                let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
+                total_taken += taken;
+                for (from, to) in parts {
+                    if from < to {
+                        batch_parts.push((from, to));
+                    }
                 }
-            }
-            parts = rest;
-            if parts.is_empty() {
-                break;
             }
         }
-        pending.push(range);
-        self.has_pending.store(true, Ordering::Release);
-        let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
-        BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
-        if self.mapped {
-            mapped_read(0, taken);
+        if has_new_pending {
+            self.has_pending.store(true, Ordering::Release);
+        }
+        drop(pending);
+        if !touched_cpu {
+            return;
+        }
+        BACK_CLASS[usize::from(!self.window)].fetch_add(total_taken as u64, Ordering::Relaxed);
+        if self.mapped && total_taken > 0 {
+            mapped_read(0, total_taken);
         }
         let total = self.len as usize;
         let mut before = locked(&self.before, 4);
@@ -2897,20 +2910,15 @@ impl Shadow {
         });
         #[cfg(feature = "diagnostics")]
         SNAP_STATS[7].fetch_add(made.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if taken == 0 {
+        if total_taken == 0 {
             return;
         }
         let at = snapshot.as_mut_ptr() as usize;
-        // Noted, and taken with the submission's other snapshots when its
-        // refreshes are done (`take_snapshots`): the range is declared from
-        // here on, so nothing changes its bytes before then. The snapshot's
-        // memory stays where it is until the range is done with
-        // (`copy_back_done`).
         #[cfg(feature = "diagnostics")]
-        SNAP_STATS[10].fetch_add(taken as u64, Ordering::Relaxed);
+        SNAP_STATS[10].fetch_add(total_taken as u64, Ordering::Relaxed);
         let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.data as usize;
-        snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
+        snaps.extend(batch_parts.into_iter().map(|(from, to)| (data + from, at + from, to - from)));
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back

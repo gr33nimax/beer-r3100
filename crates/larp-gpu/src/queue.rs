@@ -353,22 +353,47 @@ impl Ahead {
         }
     }
 
+    pub(crate) fn try_merge(&mut self, next: &mut Ahead) -> bool {
+        if self.queue != next.queue || self.to != next.to || !self.tail.is_empty() || self.lists + next.lists > 256 {
+            return false;
+        }
+        if !next.head.is_empty() {
+            if let Some((last_taken, last_order)) = self.head.last_mut()
+                && next.head.len() == 1
+            {
+                let (ntaken, norder) = next.head.pop().unwrap();
+                let offset = last_taken.len();
+                last_order.extend(norder.into_iter().map(|i| i + offset));
+                last_taken.extend(ntaken);
+            } else {
+                self.head.append(&mut next.head);
+            }
+        }
+        self.tail.append(&mut next.tail);
+        self.lists += next.lists;
+        true
+    }
+
     pub(crate) fn lists(&self) -> usize {
         self.lists
     }
 
     pub(crate) fn run(self) {
         let this = self.queue as This;
-        let Some(host) = crate::host::host() else {
+        let Some(_host) = crate::host::host() else {
             return;
         };
-        let (now, behind) = if lock(&queue(this).held).is_empty() {
+        let held = lock(&queue(this).held);
+        let (now, behind) = if held.is_empty() {
             (self.head, Vec::new())
         } else {
             (Vec::new(), self.head)
         };
-        for (taken, order) in now {
-            host.execute_late(taken, order, self.to, [0; 2]);
+        drop(held);
+        if let Some(host) = crate::host::host() {
+            for (taken, order) in now {
+                host.execute_late(taken, order, self.to, [0; 2]);
+            }
         }
         let mut pushed = false;
         {
@@ -388,6 +413,32 @@ impl Ahead {
         }
         release_held(false, Releaser::Queue);
     }
+}
+
+fn async_thin_submit() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = match std::env::var("LARP_ASYNC_THIN_SUBMIT").ok().as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+            Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+            _ => crate::host::effective_frame_threads() <= 8,
+        };
+        if enabled {
+            tracing::info!("async thin submit (LARP_ASYNC_THIN_SUBMIT=1): thin translation waits run on larp-submit-ahead");
+        }
+        enabled
+    })
+}
+
+pub(crate) fn run_thin_ahead(queue: usize, batch: crate::list::ThinSubmittedBatch) {
+    let (made, keep_alive) = batch.finish();
+    if made.is_empty() {
+        return;
+    }
+    let ahead = Ahead::take(queue as This, &made);
+    crate::dlssfg::submitted(&made);
+    drop(keep_alive);
+    ahead.run();
 }
 
 /// Keep the fast path in `release_held` in sync with every source of waits,
@@ -544,7 +595,7 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -556,6 +607,45 @@ fn drain_held(all: bool) {
                                 order.len()
                             )
                         });
+                        let late = crate::host::late();
+                        if late && crate::host::host().is_some() {
+                            loop {
+                                let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                                let can_merge = if let Some(Held::Run(_, next_order, _)) = held.get(waits) {
+                                    order.len() + next_order.len() <= 256
+                                        && held
+                                            .iter()
+                                            .take(waits)
+                                            .all(|h| matches!(h, Held::Value(w) if value_met(w).is_some()))
+                                } else {
+                                    false
+                                };
+                                if !can_merge {
+                                    break;
+                                }
+                                #[cfg(feature = "diagnostics")]
+                                if waits > 0 {
+                                    crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                                }
+                                for _ in 0..waits {
+                                    if let Some(Held::Value(w)) = held.pop_front()
+                                        && let Some(w_after) = value_met(&w)
+                                    {
+                                        for (b, a) in after.iter_mut().zip(w_after) {
+                                            *b = (*b).max(a);
+                                        }
+                                    }
+                                }
+                                if let Some(Held::Run(next_lists, next_order, next_after)) = held.pop_front() {
+                                    for (b, a) in after.iter_mut().zip(next_after) {
+                                        *b = (*b).max(a);
+                                    }
+                                    let offset = lists.len();
+                                    order.extend(next_order.into_iter().map(|i| i + offset));
+                                    lists.extend(next_lists);
+                                }
+                            }
+                        }
                         // Diagnostics: the part behind this one stands at
                         // waits that are met already, so the two could have
                         // been one host submission (one wait for the card,
@@ -570,7 +660,7 @@ fn drain_held(all: bool) {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
-                        if crate::host::late()
+                        if late
                             && let Some(host) = crate::host::host()
                         {
                             // Not waited for: the host keeps the lists
@@ -798,6 +888,20 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        #[cfg(not(feature = "diagnostics"))]
+        if !this.is_null()
+            && crate::submitahead::on()
+            && crate::list::thin_on()
+            && async_thin_submit()
+            && crate::list::thin_all_front(lists)
+        {
+            larp_tracy::title_thread_name("title: submits");
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+            let began = std::time::Instant::now();
+            let batch = crate::list::thin_take_submitted(lists);
+            crate::submitahead::push_thin_lists(this as usize, batch, began);
+            return;
+        }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {

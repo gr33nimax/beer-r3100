@@ -30,21 +30,41 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
 /// frame pacing.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+const LOW_CORE_SPIN_MARGIN: Duration = Duration::from_micros(350);
 
-/// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
-/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
-fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+fn spin_margin() -> Duration {
+    static MARGIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        if let Ok(val) = std::env::var("LARP_SPIN_MARGIN_US")
+            && let Ok(us) = val.trim().parse::<u64>()
+        {
+            return Duration::from_micros(us.min(5000));
+        }
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        if cpus <= 8 { LOW_CORE_SPIN_MARGIN } else { SPIN_MARGIN }
+    })
+}
+
+/// Splits a wait duration into `(coarse_sleep, spin_tail)` using a custom margin.
+fn sleep_spin_split_with(wait: Duration, margin: Duration) -> (Duration, Duration) {
     if wait.is_zero() {
         return (Duration::ZERO, Duration::ZERO);
     }
-    if wait > SPIN_MARGIN {
-        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    if wait > margin {
+        (wait - margin, margin)
     } else {
         (Duration::ZERO, wait)
     }
 }
 
-/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
+/// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
+/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
+#[cfg_attr(not(test), allow(dead_code))]
+fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+    sleep_spin_split_with(wait, SPIN_MARGIN)
+}
+
+/// Hybrid sleep + `spin_margin()` spin tail wait; returns immediately when
 /// `wait` is zero.
 fn sleep_then_spin(wait: Duration) {
     if wait.is_zero() {
@@ -53,7 +73,7 @@ fn sleep_then_spin(wait: Duration) {
     let Some(deadline) = Instant::now().checked_add(wait) else {
         return;
     };
-    let (coarse, _) = sleep_spin_split(wait);
+    let (coarse, _) = sleep_spin_split_with(wait, spin_margin());
     if !coarse.is_zero() {
         std::thread::sleep(coarse);
     }

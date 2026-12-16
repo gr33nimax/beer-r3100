@@ -2536,6 +2536,85 @@ fn lighting_prof_enabled() -> bool {
     })
 }
 
+fn phase_prof_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_PHASE_PROF").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "on" | "yes")
+        )
+    })
+}
+
+const PHASE_PROF_SLOTS: usize = 512;
+static PHASE_PROF_TOTAL_US: [AtomicU64; PHASE_PROF_SLOTS] = [const { AtomicU64::new(0) }; PHASE_PROF_SLOTS];
+static PHASE_PROF_CALLS: [AtomicU64; PHASE_PROF_SLOTS] = [const { AtomicU64::new(0) }; PHASE_PROF_SLOTS];
+static PHASE_PROF_PID: [AtomicU32; PHASE_PROF_SLOTS] = [const { AtomicU32::new(0) }; PHASE_PROF_SLOTS];
+static PHASE_PROF_RVA: [AtomicU32; PHASE_PROF_SLOTS] = [const { AtomicU32::new(0) }; PHASE_PROF_SLOTS];
+static PHASE_PROF_LAST_US: AtomicU64 = AtomicU64::new(0);
+
+fn phase_prof_record(slot: usize, pid: u32, fn_rva: u32, dt_us: u64) {
+    let slot = slot & (PHASE_PROF_SLOTS - 1);
+    PHASE_PROF_PID[slot].store(pid, Ordering::Relaxed);
+    PHASE_PROF_RVA[slot].store(fn_rva, Ordering::Relaxed);
+    PHASE_PROF_TOTAL_US[slot].fetch_add(dt_us, Ordering::Relaxed);
+    PHASE_PROF_CALLS[slot].fetch_add(1, Ordering::Relaxed);
+
+    let now = light_prof_now_us();
+    let prev = PHASE_PROF_LAST_US.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 5_000_000 {
+        return;
+    }
+    if PHASE_PROF_LAST_US
+        .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    if prev == 0 {
+        return;
+    }
+    let window_ms = (now - prev) as f64 / 1000.0;
+    let mut rows = Vec::new();
+    for i in 0..PHASE_PROF_SLOTS {
+        let total_us = PHASE_PROF_TOTAL_US[i].swap(0, Ordering::Relaxed);
+        let calls = PHASE_PROF_CALLS[i].swap(0, Ordering::Relaxed);
+        if calls == 0 {
+            continue;
+        }
+        rows.push((
+            i,
+            PHASE_PROF_PID[i].load(Ordering::Relaxed),
+            PHASE_PROF_RVA[i].load(Ordering::Relaxed),
+            total_us,
+            calls,
+            LPT_EMA_US[i].load(Ordering::Relaxed),
+        ));
+    }
+    if rows.is_empty() {
+        return;
+    }
+    rows.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+    let mut summary = String::new();
+    for (rank, (slot, pid, rva, total_us, calls, ema)) in rows.iter().take(15).enumerate() {
+        use std::fmt::Write;
+        let _ = write!(
+            summary,
+            "{}#{}:slot={}:pid={}:rva={:#x}:tot={:.1}ms:n={}:avg={:.0}us:ema={}us",
+            if rank == 0 { "" } else { " | " },
+            rank + 1,
+            slot,
+            pid,
+            rva,
+            *total_us as f64 / 1000.0,
+            calls,
+            *total_us as f64 / (*calls as f64),
+            ema
+        );
+    }
+    tracing::info!(window_ms = format_args!("{window_ms:.0}"), "PHASE_PROF top15: {summary}");
+}
+
 // ============================================================================
 // Parallel Split of Lighting Phase (`phase=1`, `0x15b4aa0`/`0x15b4ab0`) &
 // Phase 11 (`phase=11`, `0x1258ad0`/`0x1258ae0`)
@@ -3814,6 +3893,8 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let base = LPT_BASE.load(Ordering::Relaxed);
     let mut kind = ExecKind::default();
     let mut ema_slot: Option<usize> = None;
+    let mut prof_pid: u32 = 0;
+    let mut prof_rva: u32 = 0;
     if task != 0 && base != 0 {
         // SAFETY: `task` is a live record in `[0x9c3be60..]`; `[task]` is the phase object.
         unsafe {
@@ -3821,7 +3902,10 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             if phase != 0 {
                 let fn_ptr = ((phase + 0x08) as *const usize).read();
                 let pid = ((phase + 0x1C) as *const u32).read();
-                kind = classify_exec_phase(phase, fn_ptr.wrapping_sub(base), pid);
+                let rva = fn_ptr.wrapping_sub(base);
+                prof_pid = pid;
+                prof_rva = rva as u32;
+                kind = classify_exec_phase(phase, rva, pid);
                 ema_slot = Some(match (kind.light, kind.p11) {
                     (1, _) => EMA_LIGHT_A,
                     (_, 1) => EMA_P11_A,
@@ -3866,7 +3950,8 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     }
 
     let track_ema = ema_slot.is_some() && matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
-    let t0 = if track_ema || ((is_lighting || p11_kind != 0) && lighting_prof_enabled()) {
+    let prof_phase = phase_prof_enabled() && ema_slot.is_some();
+    let t0 = if track_ema || prof_phase || ((is_lighting || p11_kind != 0) && lighting_prof_enabled()) {
         light_prof_now_us()
     } else {
         0
@@ -3890,6 +3975,11 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             dt
         };
         lpt_ema_update(slot, elapsed.min(u64::from(u32::MAX)) as u32);
+    }
+    if prof_phase
+        && let Some(slot) = ema_slot
+    {
+        phase_prof_record(slot, prof_pid, prof_rva, dt);
     }
 
     if is_lighting {
@@ -3974,7 +4064,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     let want_p11_split = p11_split_enabled();
     let want_light_boost = lighting_boost_enabled();
     let want_rt_boost = rt_phase_boost_enabled();
-    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled();
+    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled() || phase_prof_enabled();
     if !want_exec {
         tracing::info!("subrender LPT/splits: all features disabled by environment");
         return;

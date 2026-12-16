@@ -27,13 +27,7 @@ pub(crate) enum Pool {
 impl Pool {
     fn count(self, logical: usize) -> usize {
         match self {
-            Self::Apu => {
-                if logical <= 8 {
-                    1
-                } else {
-                    (logical / 4).clamp(1, 4)
-                }
-            }
+            Self::Apu => (logical / 4).clamp(1, 4),
             Self::Dsp => (logical / 8).clamp(1, 2),
         }
     }
@@ -146,7 +140,6 @@ where
             std::thread::Builder::new()
                 .name(format!("larp-{name}-{i}"))
                 .spawn(move || {
-                    crate::modules::placement::bind_background_ecores(true);
                     crate::modules::placement::console_float_mode();
                     // SAFETY: this thread's own pseudo handle.
                     let raised =
@@ -274,7 +267,7 @@ mod tests {
         for (logical, expected) in [
             (1, (1, 1)),
             (7, (1, 1)),
-            (8, (1, 1)),
+            (8, (2, 1)),
             (11, (2, 1)),
             (12, (3, 1)),
             (15, (3, 1)),
@@ -285,9 +278,9 @@ mod tests {
         ] {
             assert_eq!(sizes(logical, None), expected);
         }
-        assert_eq!(sizes(16, Some(" 8 ")), (1, 1));
+        assert_eq!(sizes(16, Some(" 8 ")), (2, 1));
         assert_eq!(sizes(24, Some("12")), (3, 1));
-        assert_eq!(sizes(8, Some("16")), (1, 1));
+        assert_eq!(sizes(8, Some("16")), (2, 1));
         for invalid in ["", "0", "-1", "bad"] {
             assert_eq!(sizes(16, Some(invalid)), (4, 2));
         }

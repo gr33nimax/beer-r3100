@@ -90,6 +90,8 @@ pub(crate) fn on() -> bool {
 enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
+    /// A non-blocking thin-list submission finished and executed on `larp-submit-ahead`.
+    ThinLists(usize, crate::list::ThinSubmittedBatch),
     /// A queue `Signal` or `Wait`.
     Call(Box<dyn FnOnce() + Send>),
 }
@@ -203,6 +205,14 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
+/// Enqueues a non-blocking thin submission batch (`LARP_ASYNC_THIN_SUBMIT`).
+pub(crate) fn push_thin_lists(queue: usize, batch: crate::list::ThinSubmittedBatch, began: Instant) {
+    add(CALLS, 1);
+    add(LISTS, batch.lists() as u64);
+    push(Work::ThinLists(queue, batch));
+    add(TAKE_US, began.elapsed().as_micros() as u64);
+}
+
 /// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     add(OTHER, 1);
@@ -236,6 +246,7 @@ fn wait_all(why: Drain) {
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
+        Work::ThinLists(queue, batch) => crate::queue::run_thin_ahead(queue, batch),
         Work::Call(call) => call(),
     }
 }
@@ -251,13 +262,23 @@ fn worker() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     loop {
-        let (work, at) = {
+        let (work, at, merged) = {
             let mut line = lock();
             while line.queue.is_empty() {
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            let Some((work, at)) = line.queue.pop_front() else { continue };
-            (work, at)
+            let Some((mut work, at)) = line.queue.pop_front() else { continue };
+            let mut merged: u64 = 1;
+            if let Work::Lists(ref mut ahead) = work {
+                while let Some((Work::Lists(next), _)) = line.queue.front_mut() {
+                    if !ahead.try_merge(next) {
+                        break;
+                    }
+                    line.queue.pop_front();
+                    merged += 1;
+                }
+            }
+            (work, at, merged)
         };
         let delay = at.elapsed().as_micros() as u64;
         add(RUNS, 1);
@@ -275,7 +296,7 @@ fn worker() {
         add(RUN_US, began.elapsed().as_micros() as u64);
         {
             let mut line = lock();
-            line.done += 1;
+            line.done += merged;
             DONE.store(line.done, SeqCst);
         }
         RAN.notify_all();

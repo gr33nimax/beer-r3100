@@ -329,26 +329,26 @@ impl RangeFilter {
         if end <= start {
             return;
         }
-        if start < self.min.load(SeqCst) {
+        if start < self.min.load(Relaxed) {
             self.min.fetch_min(start, SeqCst);
         }
-        if end > self.max.load(SeqCst) {
+        if end > self.max.load(Relaxed) {
             self.max.fetch_max(end, SeqCst);
-        }
-        let first = start >> Self::BLOCK_SHIFT;
-        let last = (end - 1) >> Self::BLOCK_SHIFT;
-        if last - first >= Self::BLOOM_MAX_BLOCKS {
-            if !self.wide.load(SeqCst) {
-                self.wide.store(true, SeqCst);
-            }
-            return;
         }
         if self.wide.load(Relaxed) {
             return;
         }
+        let first = start >> Self::BLOCK_SHIFT;
+        let last = (end - 1) >> Self::BLOCK_SHIFT;
+        if last - first >= Self::BLOOM_MAX_BLOCKS {
+            if !self.wide.load(Relaxed) {
+                self.wide.store(true, SeqCst);
+            }
+            return;
+        }
         for b in first..=last {
             let (word, bit) = Self::block_bit(b);
-            if self.bloom[word].load(SeqCst) & bit == 0 {
+            if self.bloom[word].load(Relaxed) & bit == 0 {
                 self.bloom[word].fetch_or(bit, SeqCst);
             }
         }

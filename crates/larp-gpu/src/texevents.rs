@@ -2915,8 +2915,13 @@ pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
 /// until its hold ends (the flip makes it), and so does one the title freed
 /// until `crate::slotfree` gives it back ([`slot_returning`] makes it); one
 /// made from a record since is not among them.
+#[allow(dead_code)]
 pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
-    if LINGERING.load(Relaxed) == 0 {
+    lingered_capped(finished, usize::MAX)
+}
+
+pub(crate) fn lingered_capped(finished: u64, max_items: usize) -> Vec<(u64, Arc<Hosted>)> {
+    if LINGERING.load(Relaxed) == 0 || max_items == 0 {
         return Vec::new();
     }
     let frame = crate::frame::current();
@@ -2928,7 +2933,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
-        while i < all.len() {
+        while i < all.len() && over.len() < max_items {
             let (number, since, handle, _) = &all[i];
             if *number <= finished
                 && since + LINGER_FRAMES <= frame

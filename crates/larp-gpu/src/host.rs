@@ -1297,6 +1297,11 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Per-stage submission prep breakdown (microseconds since last 5s summary):
+/// `[0] ask_once, [1] run_deferred+flush, [2] texture_send, [3] card_before, [4] send_groups`.
+static SUBMIT_STAGE_US: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -5246,7 +5251,7 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+const LATE_MOST: usize = 512;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -8828,7 +8833,7 @@ impl Host {
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
-        for (handle, hosted) in crate::texevents::lingered(finished()) {
+        for (handle, hosted) in crate::texevents::lingered_capped(finished(), 64) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
                 && crate::descriptor::unmake_shown(handle, texture)
@@ -11514,6 +11519,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
+        let t_ask = std::time::Instant::now();
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
@@ -11585,6 +11591,7 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
+        SUBMIT_STAGE_US[0].fetch_add(t_ask.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
@@ -11603,6 +11610,7 @@ impl Host {
             }
             Some(waits)
         });
+        let mut defer_us: u64 = 0;
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -11626,7 +11634,9 @@ impl Host {
                     settled += waited;
                 }
             }
+            let t_def = std::time::Instant::now();
             list.run_deferred(&mut batch);
+            defer_us += t_def.elapsed().as_micros() as u64;
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -11703,7 +11713,10 @@ impl Host {
             crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        let t_flush = std::time::Instant::now();
         batch.flush();
+        defer_us += t_flush.elapsed().as_micros() as u64;
+        SUBMIT_STAGE_US[1].fetch_add(defer_us, Ordering::Relaxed);
         let card_copies = std::mem::take(&mut batch.card_copies);
         SUBMIT_BATCH.set(batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
@@ -11743,7 +11756,9 @@ impl Host {
         // a newly created tiled alias-pool member.
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        let t_tex = std::time::Instant::now();
         self.texture_send(this_submission, prelude_sends.as_mut());
+        SUBMIT_STAGE_US[2].fetch_add(t_tex.elapsed().as_micros() as u64, Ordering::Relaxed);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -11818,7 +11833,9 @@ impl Host {
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
         SUBMIT_COPIES.set(copies);
+        let t_card = std::time::Instant::now();
         let card = self.card_before(&back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
+        SUBMIT_STAGE_US[3].fetch_add(t_card.elapsed().as_micros() as u64, Ordering::Relaxed);
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
@@ -11901,7 +11918,10 @@ impl Host {
                 // Skipping this wait on `own` lets a 0.05 ms Present finish and
                 // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                let t_exec = std::time::Instant::now();
+                let sent = self.send_groups(&mut submitted, queue, &lists, &ends);
+                SUBMIT_STAGE_US[4].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+                sent
             });
             cut_executed.fire();
             self.card_sent(queue);
@@ -14348,6 +14368,49 @@ impl HostList {
             .push(Step::HostRead(src as usize, len, Box::new(work)));
     }
 
+    /// Batches consecutive [`Step::GpuWrite`] entries per shadow copy so
+    /// pending/flights/before/SNAPS locks are taken once per contiguous shadow group.
+    fn run_gpu_write_batch(steps: &[Step], batch: &mut Batch) {
+        thread_local! {
+            static WRITE_BATCH: std::cell::RefCell<Vec<(usize, usize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        WRITE_BATCH.with(|cell| {
+            let mut ranges = cell.borrow_mut();
+            let mut i = 0;
+            while i < steps.len() {
+                let Step::GpuWrite(shadow, addr, len) = &steps[i] else {
+                    i += 1;
+                    continue;
+                };
+                ranges.clear();
+                ranges.push((*addr, *len));
+                let mut end = i + 1;
+                while let Some(Step::GpuWrite(next_sh, naddr, nlen)) = steps.get(end)
+                    && std::sync::Arc::ptr_eq(shadow, next_sh)
+                {
+                    ranges.push((*naddr, *nlen));
+                    end += 1;
+                }
+                if batch.has(shadow) {
+                    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
+                    batch.flush_one(shadow);
+                }
+                #[cfg(feature = "diagnostics")]
+                let snapshot = std::time::Instant::now();
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                shadow.writing_batch(&ranges);
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::GpuWrites, ranges.len() as u64);
+                    add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
+                }
+                i = end;
+            }
+        });
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
@@ -14385,7 +14448,23 @@ impl HostList {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
-        for step in &self.deferred().copies {
+        let mut step_idx = 0;
+        let deferred = self.deferred();
+        let steps = &deferred.copies;
+        while step_idx < steps.len() {
+            let step = &steps[step_idx];
+            if let Step::GpuWrite(_, _, _) = step
+                && matches!(steps.get(step_idx + 1), Some(Step::GpuWrite(..)))
+            {
+                let mut end = step_idx + 2;
+                while matches!(steps.get(end), Some(Step::GpuWrite(..))) {
+                    end += 1;
+                }
+                Self::run_gpu_write_batch(&steps[step_idx..end], batch);
+                step_idx = end;
+                continue;
+            }
+            step_idx += 1;
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -15664,6 +15743,7 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    frames_5s: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -15686,6 +15766,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
+            frames_5s: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -15796,6 +15877,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.frames_5s += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -15999,9 +16081,18 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let frames_5s = f64::from(self.frames_5s.max(1));
+            self.frames_5s = 0;
             self.intervals_line();
-            crate::submitahead::line(frames);
+            crate::submitahead::line(frames_5s);
             crate::reflex::line();
+            {
+                let stages = SUBMIT_STAGE_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames_5s);
+                tracing::info!(
+                    "submit stages per frame: ask {:.2} ms, defer {:.2} ms, tex {:.2} ms, card {:.2} ms, exec {:.2} ms",
+                    stages[0], stages[1], stages[2], stages[3], stages[4],
+                );
+            }
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -16013,9 +16104,9 @@ impl Meter {
             );
             {
                 use crate::shadow::SMALL;
-                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
                 let merge: [f64; 4] =
-                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
                 tracing::debug!(
                     "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
                      PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
@@ -16049,11 +16140,11 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
-            crate::made::log(frames);
-            crate::allocators::log(frames);
+            crate::made::log(frames_5s);
+            crate::allocators::log(frames_5s);
             {
-                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
+                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
                 // The sweep is a diagnostics build's (`crate::draw`'s pass).
                 #[cfg(feature = "diagnostics")]
                 let sweep = {

@@ -3186,6 +3186,16 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
 
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
+pub(crate) use thin::SubmittedBatch as ThinSubmittedBatch;
+
+pub(crate) fn thin_all_front(lists: &[This]) -> bool {
+    thin::all_front(lists)
+}
+
+pub(crate) fn thin_take_submitted(lists: &[This]) -> ThinSubmittedBatch {
+    thin::take_submitted(lists)
+}
+
 pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }

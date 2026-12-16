@@ -2775,7 +2775,7 @@ fn in_world_requested_cap() -> usize {
         }
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         if logical <= 8 {
-            1
+            2
         } else {
             (logical / 3).clamp(2, 3).max(in_world_worker_cap())
         }

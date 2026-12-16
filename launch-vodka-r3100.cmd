@@ -26,10 +26,11 @@ set "LARP_MFG_UNLOCKER=%RELEASE_DIR%\mfg\MFGUnlocker.dll"
 set "LARP_FSR_PATH=%RELEASE_DIR%\fsr"
 set "LARP_XESS_PATH=%RELEASE_DIR%\xess"
 
-set "LARP_RESOLUTION=1920x1080"
-set "LARP_MIP_BIAS=auto-soft"
-set "LARP_NO_MODS=0"
-set "LARP_LOG_FILE=%LOCALAPPDATA%\larp\vodka-r3100-last-run.log"
+if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1920x1080"
+if not defined LARP_MIP_BIAS set "LARP_MIP_BIAS=auto"
+if not defined LARP_SL_BUFFERS set "LARP_SL_BUFFERS=3"
+if not defined LARP_NO_MODS set "LARP_NO_MODS=0"
+if not defined LARP_LOG_FILE set "LARP_LOG_FILE=%LOCALAPPDATA%\larp\vodka-r3100-last-run.log"
 
 pushd "%RELEASE_DIR%"
 "%RELEASE_DIR%\vodka.exe" run "%GAME_EXE%" --execute --console series-s %*

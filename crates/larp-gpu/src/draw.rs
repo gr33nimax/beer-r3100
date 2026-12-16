@@ -6634,12 +6634,7 @@ impl State {
                 }
             })
         });
-        if p.stages.iter().any(|s| {
-            let sh = s.translated();
-            sh.replaced || sh.stores
-        }) {
-            list.bump_indirect_epoch();
-        }
+        list.bump_indirect_epoch();
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.

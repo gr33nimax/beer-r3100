@@ -1267,8 +1267,7 @@ const XMA_WORKERS: usize = 2;
 static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
 
 fn xma_workers() -> usize {
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    if cpus <= 8 { 1 } else { XMA_WORKERS }
+    XMA_WORKERS
 }
 
 /// Starts the workers on the first enabled voice and wakes the owner of this
@@ -1284,7 +1283,6 @@ fn wake_decoder_slot(index: u32) {
             let spawned = std::thread::Builder::new()
                 .name(format!("larp XMA decoder {worker}"))
                 .spawn(move || {
-                    super::placement::bind_background_ecores(true);
                     let workers = DECODERS.wait().len();
                     super::placement::console_float_mode();
                     if tuning().priority {
@@ -1294,7 +1292,6 @@ fn wake_decoder_slot(index: u32) {
                     if worker == 0 {
                         larp_gpu::on_report(count::report);
                     }
-                    let rest_active_ms = if worker_count == 1 { 4 } else { 2 };
                     let mut busy = Vec::new();
                     loop {
                         let active = xma().pump_partition(&mut busy, worker, workers);
@@ -1303,7 +1300,7 @@ fn wake_decoder_slot(index: u32) {
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         // Even an enable between the scan and park leaves a
                         // token: the bit is published before the owner's unpark.
-                        let rest_ms = if active == 0 { 20 } else { rest_active_ms };
+                        let rest_ms = if active == 0 { 20 } else { 2 };
                         std::thread::park_timeout(Duration::from_millis(rest_ms));
                         #[cfg(feature = "diagnostics")]
                         if active > 0 {
