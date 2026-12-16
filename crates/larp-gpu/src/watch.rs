@@ -113,6 +113,34 @@ static JOURNALS: [RwLock<crate::shadow::cold_skip::Written>; JOURNAL_SHARDS] =
 /// writes reported by `GetWriteWatch`, sharded identically to [`JOURNALS`].
 static SUB_JOURNALS: [RwLock<BTreeMap<usize, (u64, u64, u16)>>; JOURNAL_SHARDS] =
     [const { RwLock::new(BTreeMap::new()) }; JOURNAL_SHARDS];
+/// Rotating shard cursor for [`prune_sub_journals`].
+static SUB_JOURNAL_PRUNE_CURSOR: AtomicUsize = AtomicUsize::new(0);
+const SUB_JOURNAL_PRUNE_THRESHOLD: usize = 2048;
+const SUB_JOURNAL_PRUNE_WINDOW: u64 = 8192;
+
+/// Prunes stale 4 KiB sub-journal entries across a small slice of shards
+/// whenever a shard exceeds `SUB_JOURNAL_PRUNE_THRESHOLD` entries, bounding
+/// long-session memory and BTree traversal overhead.
+pub(crate) fn prune_sub_journals() {
+    if !dirty4k() {
+        return;
+    }
+    let cutoff = ASKED.load(Ordering::Relaxed).saturating_sub(SUB_JOURNAL_PRUNE_WINDOW);
+    if cutoff == 0 {
+        return;
+    }
+    let start = SUB_JOURNAL_PRUNE_CURSOR.fetch_add(4, Ordering::Relaxed);
+    for step in 0..4 {
+        let shard = (start + step) & (JOURNAL_SHARDS - 1);
+        let len = SUB_JOURNALS[shard].read().unwrap_or_else(|e| e.into_inner()).len();
+        if len > SUB_JOURNAL_PRUNE_THRESHOLD {
+            let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
+            if sub.len() > SUB_JOURNAL_PRUNE_THRESHOLD {
+                sub.retain(|_, &mut (last_ask, _, _)| last_ask >= cutoff);
+            }
+        }
+    }
+}
 /// In-flight guarded write notes between `guard()` releasing `GUARDS` and
 /// `journal_record_and_read_marked()` updating `JOURNALS`, per journal shard.
 static PENDING_JOURNAL_NOTES: [AtomicUsize; JOURNAL_SHARDS] =
@@ -4383,5 +4411,33 @@ mod watch_tests {
             AHEAD_ACTIVE.store(prev.3, Ordering::Release);
         }
         journal_clear_range(first, last);
+    }
+
+    #[test]
+    fn prune_sub_journals_evicts_stale_entries_and_keeps_recent_ones() {
+        let shard = 0usize;
+        let saved_asked = ASKED.load(Ordering::Relaxed);
+        let saved_cursor = SUB_JOURNAL_PRUNE_CURSOR.load(Ordering::Relaxed);
+        let base_page = shard << JOURNAL_PAGE_STRIPE_SHIFT;
+        {
+            let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
+            sub.clear();
+            for p in 0..=SUB_JOURNAL_PRUNE_THRESHOLD + 5 {
+                let ask = if p < 100 { 10 } else { 20_000 };
+                sub.insert(base_page + p, (ask, 0, 0xFFFF));
+            }
+        }
+        ASKED.store(20_500, Ordering::Relaxed);
+        SUB_JOURNAL_PRUNE_CURSOR.store(0, Ordering::Relaxed);
+        prune_sub_journals();
+        {
+            let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(sub.len(), SUB_JOURNAL_PRUNE_THRESHOLD + 6 - 100);
+            assert!(!sub.contains_key(&base_page));
+            assert!(sub.contains_key(&(base_page + 100)));
+            sub.clear();
+        }
+        ASKED.store(saved_asked, Ordering::Relaxed);
+        SUB_JOURNAL_PRUNE_CURSOR.store(saved_cursor, Ordering::Relaxed);
     }
 }

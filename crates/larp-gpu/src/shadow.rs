@@ -1542,13 +1542,22 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide_for_each(copy_groups(snaps), |group| {
-        for (src, dst, len) in group {
+    let total_bytes: usize = snaps.iter().map(|&(_, _, len)| len).sum();
+    if crate::host::effective_frame_threads() <= 8 && total_bytes < (2 << 20) {
+        for (src, dst, len) in snaps {
             // SAFETY: the caller's ranges: a host copy's mapping and
             // its snapshot, which do not overlap.
             unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
         }
-    });
+    } else {
+        wide_for_each(copy_groups(snaps), |group| {
+            for (src, dst, len) in group {
+                // SAFETY: the caller's ranges: a host copy's mapping and
+                // its snapshot, which do not overlap.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        });
+    }
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared

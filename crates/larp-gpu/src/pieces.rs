@@ -111,7 +111,7 @@
 //! title's premises the design rests on.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -297,6 +297,8 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// True whenever `STATE` has queued uploads (`copies`), bytes waiting, or `resting` entries.
+static HAS_WORK: AtomicBool = AtomicBool::new(false);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -513,6 +515,7 @@ impl State {
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
+        HAS_WORK.store(true, Release);
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -790,6 +793,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         return;
     };
     let (to, offset_in) = to;
+    HAS_WORK.store(true, Release);
     s.copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
@@ -817,7 +821,10 @@ fn wait_for_room(len: u64) {
             g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    s.bytes += len;
+    HAS_WORK.store(true, Release);
 }
 
 fn release_room(len: u64) {
@@ -829,12 +836,19 @@ fn release_room(len: u64) {
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+    if !HAS_WORK.load(Acquire) {
+        return Vec::new();
+    }
     let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
+    let Some(s) = g.as_mut() else {
+        HAS_WORK.store(false, Release);
+        return Vec::new();
+    };
     s.settle();
     let copies = std::mem::take(&mut s.copies);
     let had = s.bytes;
     s.bytes = 0;
+    HAS_WORK.store(!s.resting.is_empty(), Release);
     drop(g);
     if had != 0 {
         DRAINED.notify_all();

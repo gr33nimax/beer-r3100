@@ -2885,7 +2885,8 @@ pub(crate) fn due() -> Vec<u64> {
 /// Slots that show a texture whose memory the title released: the
 /// submission whose lists were the last sent when the drain heard of it,
 /// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+static LINGER: Mutex<std::collections::VecDeque<(u64, u64, u64, Arc<Hosted>)>> =
+    Mutex::new(std::collections::VecDeque::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
 /// Frames a slot keeps a released texture: the title's own wait between a
@@ -2904,7 +2905,7 @@ const LINGER_FRAMES: u64 = 2;
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
+    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push_back((number, crate::frame::current(), handle, hosted));
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -2935,12 +2936,17 @@ pub(crate) fn lingered_capped(finished: u64, max_items: usize) -> Vec<(u64, Arc<
         let mut i = 0;
         while i < all.len() && over.len() < max_items {
             let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
-            {
-                let (_, _, handle, hosted) = all.swap_remove(i);
+            if *number > finished || since + LINGER_FRAMES > frame {
+                // `linger()` pushes monotonically by (submission number, frame).
+                break;
+            }
+            if !holding.as_ref().is_some_and(|h| h.contains_key(handle)) && !freed_held(handle) {
+                let (_, _, handle, hosted) = if i == 0 {
+                    all.pop_front().expect("checked index 0")
+                } else {
+                    // Keep monotonic ordering of remaining entries for the early break.
+                    all.remove(i).expect("checked index i")
+                };
                 over.push((handle, hosted));
             } else {
                 i += 1;

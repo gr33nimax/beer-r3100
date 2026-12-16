@@ -255,11 +255,19 @@ fn run(work: Work) {
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
-    // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
+    crate::host::relay_thread();
+    // Match the title's submit thread priority on many-core CPUs, while keeping
+    // ABOVE_NORMAL on <= 8T so tight 2C+2C Zen 2 scheduling does not starve
+    // title/thin workers when the submit-ahead queue runs prep.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
         use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let prio = if crate::host::effective_frame_threads() <= 8 {
+            THREAD_PRIORITY_ABOVE_NORMAL
+        } else {
+            THREAD_PRIORITY_HIGHEST
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
     }
     loop {
         let (work, at, merged) = {
