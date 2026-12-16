@@ -821,7 +821,6 @@ fn wait_for_room(len: u64) {
             g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    let mut g = state();
     let s = g.get_or_insert_with(State::default);
     s.bytes += len;
     HAS_WORK.store(true, Release);
@@ -1527,5 +1526,20 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_room_sets_has_work_without_deadlock() {
+        HAS_WORK.store(false, Release);
+        wait_for_room(64);
+        assert!(HAS_WORK.load(Acquire));
+        assert!(take().is_empty());
+        assert!(!HAS_WORK.load(Acquire));
+        *state() = None;
     }
 }
