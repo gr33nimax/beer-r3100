@@ -1458,6 +1458,8 @@ impl Default for PromotedStageArg {
 #[derive(Clone, Default)]
 struct PromotedStageEntry {
     generation: u32,
+    transient_generation: u32,
+    has_transient: bool,
     promoted_srv_shifts: u32,
     stage_ptr: usize,
     pso_raw: usize,
@@ -1488,6 +1490,7 @@ impl PromotedStageEntry {
 struct PromotedStageCache {
     epoch: PromotedStageEpoch,
     generation: u32,
+    transient_generation: u32,
     sets: Option<Box<[PromotedStageSet]>>,
 }
 
@@ -1603,6 +1606,9 @@ impl PromotedStageCache {
             self.epoch = epoch;
             self.bump_generation();
         }
+        if self.transient_generation == 0 {
+            self.transient_generation = 1;
+        }
     }
 
     #[inline]
@@ -1626,6 +1632,25 @@ impl PromotedStageCache {
         }
     }
 
+    /// Bumps only transient table generation so stages referencing solely
+    /// persistent tables stay cached across per-draw transient ring fills.
+    #[inline]
+    fn bump_transient_generation(&mut self) {
+        self.transient_generation = self.transient_generation.wrapping_add(1);
+        if self.transient_generation == 0 {
+            self.transient_generation = 1;
+            if let Some(sets) = self.sets.as_mut() {
+                for set in sets.iter_mut() {
+                    for way in &mut set.ways {
+                        if way.has_transient {
+                            way.transient_generation = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[inline]
     fn lookup(
         &mut self,
@@ -1639,8 +1664,10 @@ impl PromotedStageCache {
         let set_idx = promoted_stage_set(stage_ptr);
         let set = &mut sets[set_idx];
         let generation = self.generation;
+        let transient_generation = self.transient_generation;
         for (way_idx, entry) in set.ways.iter().enumerate() {
             if entry.generation == generation
+                && (!entry.has_transient || entry.transient_generation == transient_generation)
                 && entry.stage_ptr == stage_ptr
                 && entry.pso_raw == pso_raw
                 && entry.compute == compute
@@ -1685,8 +1712,11 @@ impl PromotedStageCache {
         });
         let set = &mut sets[promoted_stage_set(stage_ptr)];
         let generation = self.generation;
+        let transient_generation = self.transient_generation;
+        let has_transient = tables.iter().any(|t| !t.persistent);
         let matching = set.ways.iter().position(|entry| {
             entry.generation == generation
+                && (!entry.has_transient || entry.transient_generation == transient_generation)
                 && entry.stage_ptr == stage_ptr
                 && entry.pso_raw == pso_raw
                 && entry.compute == compute
@@ -1694,10 +1724,17 @@ impl PromotedStageCache {
                 && entry.tables[..tables.len()] == *tables
         });
         let way_idx = matching
-            .or_else(|| set.ways.iter().position(|entry| entry.generation != generation))
+            .or_else(|| {
+                set.ways.iter().position(|entry| {
+                    entry.generation != generation
+                        || (entry.has_transient && entry.transient_generation != transient_generation)
+                })
+            })
             .unwrap_or_else(|| usize::from(set.mru ^ 1));
         let dst = &mut set.ways[way_idx];
         dst.generation = generation;
+        dst.transient_generation = transient_generation;
+        dst.has_transient = has_transient;
         dst.promoted_srv_shifts = promoted_srv_shifts;
         dst.stage_ptr = stage_ptr;
         dst.pso_raw = pso_raw;
@@ -4735,7 +4772,7 @@ impl State {
             at.built.prior |= at.built.made;
             // A ring refill can overwrite a table still bound through any
             // other slot, including the other graphics/compute root set.
-            self.promoted_stage_cache.bump_generation();
+            self.promoted_stage_cache.bump_transient_generation();
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
         } else if at.table != handle || at.described == Described::None {
             at.built.prior |= at.built.made;
@@ -5322,28 +5359,32 @@ impl State {
             let mut whole = true;
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
             let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
-                }
+            let track_all = cfg!(feature = "diagnostics");
+            let mut rem = slots;
+            while rem != 0 {
+                let slot = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
                 count = slot + 1;
+                let v = self.vertex[slot];
                 if v.address == 0 || v.size == 0 {
                     continue;
                 }
                 let Ok(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
                     return false;
                 };
-                let Some(shadow) = shadow.cloned() else {
+                let Some(shadow) = shadow else {
                     whole = false;
                     continue;
                 };
                 shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
+                views[slot] = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                if track_all || shadow.has_uploaded() {
+                    self.input_copies.push((false, shadow.clone(), v.address, u64::from(v.size)));
+                }
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -5359,7 +5400,7 @@ impl State {
             self.input_index = None;
             self.input_copies.retain(|c| !c.0);
             let v = self.index;
-            let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
+            let Ok(Some(shadow)) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
@@ -5370,7 +5411,9 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            if cfg!(feature = "diagnostics") || shadow.has_uploaded() {
+                self.input_copies.push((true, shadow.clone(), v.address, u64::from(v.size)));
+            }
             self.input_index = Some(index_key);
         }
         true
@@ -7957,6 +8000,16 @@ impl State {
         self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &mut steady)
     }
 
+    #[inline]
+    fn is_transient_table(&self, compute: bool, table_slot: u8) -> bool {
+        matches!(
+            self.table_slots[usize::from(compute)]
+                .get(usize::from(table_slot))
+                .map(|s| s.described),
+            Some(Described::Transient(_))
+        )
+    }
+
     fn promoted_cbv_gpu_tracked(
         &mut self,
         list: &HostList,
@@ -7965,11 +8018,17 @@ impl State {
         entry: u32,
         steady_out: &mut bool,
     ) -> Result<u64, UploadUnavailable> {
+        let transient = self.is_transient_table(compute, table_slot);
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
             return Ok(crate::shadow::zeros().unwrap_or(0));
         };
         let handle = table.wrapping_add(u64::from(entry) * 32);
-        let (address, size) = match crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) {
+        let words = if transient {
+            crate::descriptor::record_words_unstriped(handle)
+        } else {
+            crate::descriptor::record_words(handle)
+        };
+        let (address, size) = match crate::descriptor::record_from_words(words) {
             Some(crate::descriptor::DecodedRecord::Constant(address, size)) => (address, size),
             Some(crate::descriptor::DecodedRecord::Staged(r)) => match crate::descriptor::view_of_record(&r) {
                 Some(View::Constant(address, size)) => (address, size),
@@ -8121,11 +8180,17 @@ impl State {
             (crate::shadow::zeros().unwrap_or(0), 0u32)
         };
         let need = u64::from(max_bytes.max(16));
+        let transient = self.is_transient_table(compute, table_slot);
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
             return Ok(zeros(PromotedNull::Described));
         };
         let handle = table.wrapping_add(u64::from(entry) * 32);
-        let Some(decoded) = crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) else {
+        let words = if transient {
+            crate::descriptor::record_words_unstriped(handle)
+        } else {
+            crate::descriptor::record_words(handle)
+        };
+        let Some(decoded) = crate::descriptor::record_from_words(words) else {
             return Ok(zeros(PromotedNull::Described));
         };
         let r = match decoded {
@@ -8643,6 +8708,7 @@ impl State {
         } else {
             encoded_shape & 0x7F
         };
+        let transient = self.is_transient_table(compute, table_slot);
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
             if uav {
                 inc_promoted_more(UAV_NO_ROOT, 1);
@@ -8658,7 +8724,12 @@ impl State {
             return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
         }
         let handle = table.wrapping_add(u64::from(entry) * 32);
-        let Some(decoded) = crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) else {
+        let words = if transient {
+            crate::descriptor::record_words_unstriped(handle)
+        } else {
+            crate::descriptor::record_words(handle)
+        };
+        let Some(decoded) = crate::descriptor::record_from_words(words) else {
             if uav {
                 inc_promoted_more(UAV_NO_RECORD, 1);
             }
@@ -9233,9 +9304,12 @@ impl State {
                     if table_plan.every_slot {
                         crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                     }
+                    let transient_record = matches!(described, Described::Transient(_));
                     for &(k, kind, entry) in viewed.iter() {
                         let record = if persistent {
                             snapshot.entries[entry]
+                        } else if transient_record {
+                            crate::descriptor::record_words_unstriped(table + u64::from(k) * 32)
                         } else {
                             crate::descriptor::record_words(table + u64::from(k) * 32)
                         };
@@ -9461,10 +9535,15 @@ impl State {
         // layout's count here, since built.count can still describe a prior fill.
         let all_in_heap = count <= in_heap;
         let title = |k: u32| (all_in_heap || k < in_heap).then_some(first + k);
+        let transient = matches!(described, Described::Transient(_));
         let record_at = |i: usize, k: u32| {
             debug_assert!(k < count);
             if all_in_heap && captured.is_none() {
-                crate::descriptor::record_words(table + u64::from(k) * 32)
+                if transient {
+                    crate::descriptor::record_words_unstriped(table + u64::from(k) * 32)
+                } else {
+                    crate::descriptor::record_words(table + u64::from(k) * 32)
+                }
             } else {
                 bind_record(captured, table, in_heap, i, k)
             }
@@ -9576,7 +9655,9 @@ impl State {
                 built.note_owed(k, entry.owed, entry.lasts, &mut lasts_mask);
             }
             built.lasts_mask = lasts_mask;
-            built.refresh_shifts(host);
+            if !from_before || changed {
+                built.refresh_shifts(host);
+            }
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -9635,7 +9716,9 @@ impl State {
                 }
             }
             built.lasts_mask = lasts_mask;
-            built.refresh_shifts(host);
+            if changed {
+                built.refresh_shifts(host);
+            }
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -11427,11 +11510,14 @@ impl Built {
     /// shift (`4, 8, or 12`), for packing into bits `28..29` on `packed_shifts` shaders.
     fn refresh_shifts(&mut self, host: &crate::descriptor::host::HostHeap) {
         self.shifted.clear();
-        for (k, &w) in self.words.iter().enumerate() {
-            if w & larp_shader::emit::BYTES_IN_HEAP == 0 {
+        let null_slot = host.title_null();
+        for &e in &self.entries {
+            let k = e & crate::tablefill::INDEX;
+            let w = self.words[k as usize];
+            if w != null_slot && (w & (larp_shader::emit::BYTES_IN_HEAP | larp_shader::emit::CONSTANTS_IN_HEAP)) == 0 {
                 let sh = host.slot_shift(w);
                 if sh != 0 && sh < 16 {
-                    self.shifted.push((k as u32, sh >> 2));
+                    self.shifted.push((k, sh >> 2));
                 }
             }
         }
@@ -13866,6 +13952,29 @@ mod promoted_stage_cache_tests {
             .promoted_stage_cache
             .lookup(0x5000, 0x9000, true, &state.compute, &state.table_slots[1])
             .is_none());
+    }
+
+    #[test]
+    fn transient_table_fill_keeps_persistent_only_promoted_stages_cached() {
+        let mut state = State::default();
+        // Bind persistent table at root slot 1, and transient table at root slot 0.
+        state.set_table_noted(false, 1, 0x9000, None);
+        if let Some(st) = state.table_slots[0].get_mut(1) {
+            st.described = Described::Persistent(3);
+        }
+        state.set_table_noted(false, 0, 0x2000, Some(0xAA));
+        state.promoted_stage_cache.sync_epoch(make_epoch());
+
+        // Stage A uses only persistent slot 1; Stage B uses transient slot 0.
+        insert_entry(&mut state, 0x5100, 0x9100, false, 1, 0x1, 0xA000, 0xA100);
+        insert_entry(&mut state, 0x5200, 0x9200, false, 0, 0x2, 0xB000, 0xB100);
+        assert!(state.promoted_stage_cache.lookup(0x5100, 0x9100, false, &state.graphics, &state.table_slots[0]).is_some());
+        assert!(state.promoted_stage_cache.lookup(0x5200, 0x9200, false, &state.graphics, &state.table_slots[0]).is_some());
+
+        // New transient fill invalidates Stage B, while persistent-only Stage A stays hit!
+        state.set_table_noted(false, 0, 0x3000, Some(0xBB));
+        assert!(state.promoted_stage_cache.lookup(0x5100, 0x9100, false, &state.graphics, &state.table_slots[0]).is_some());
+        assert!(state.promoted_stage_cache.lookup(0x5200, 0x9200, false, &state.graphics, &state.table_slots[0]).is_none());
     }
 
     fn hit(state: &mut State) -> bool {

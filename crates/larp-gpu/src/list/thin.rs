@@ -67,8 +67,7 @@ fn chunk() -> usize {
             return n.min(16 * CHUNK);
         }
         let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-        let _ = cpus;
-        CHUNK
+        if cpus <= 8 { 1024 } else { CHUNK }
     })
 }
 
@@ -197,10 +196,9 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Recent objects retained for this recording (8-entry ring avoids
-    /// redundant cross-CCX COM `AddRef`/`Release` atomics on alternating binds).
-    recent_refs: [usize; 8],
-    recent_pos: u8,
+    /// All COM pointers retained for the current recording (cleared in `leave()`),
+    /// ensuring at most one `AddRef`/`Release` per object per recording.
+    retained: crate::host::FastSet<usize>,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -224,14 +222,12 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if self.recent_refs.contains(&addr) {
+        if !self.retained.insert(addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.recent_refs[self.recent_pos as usize & 7] = addr;
-        self.recent_pos = self.recent_pos.wrapping_add(1);
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -251,8 +247,7 @@ impl Front {
             }
         }
         self.words.clear();
-        self.recent_refs = [0; 8];
-        self.recent_pos = 0;
+        self.retained.clear();
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -322,14 +317,13 @@ impl Front {
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
-        let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
             inner.advance_by(&recording.handed_words, word_count);
             inner.advance(&recording.handed);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
+            if !self.refs.is_empty() {
+                inner.refs.extend(self.refs.drain(..));
             }
             let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
             if newly_scheduled && let Some(t) = inner.trace_mut() {
@@ -1563,7 +1557,7 @@ impl Recording {
                 if slot.is_boosted() {
                     if demand_prio && should_demote(required, waiting) {
                         slot.ensure_normal();
-                    } else {
+                    } else if stream_enabled() {
                         let limit = boost_limit(stream_pressure(), waiting);
                         slot.demote_excess(&BOOSTED_WORKERS, limit, set_thread_priority_os);
                     }
@@ -1695,6 +1689,7 @@ fn start() {
             if fast_cores {
                 crate::host::frame_thread();
             }
+            crate::host::relay_thread();
             if prio_mode.disable_throttling() {
                 crate::host::disable_thread_power_throttling();
             }

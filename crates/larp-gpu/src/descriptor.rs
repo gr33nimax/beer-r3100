@@ -1722,6 +1722,27 @@ pub(crate) fn record_words(handle: u64) -> [u64; 4] {
     unsafe { std::mem::transmute(read_record::<8>(handle)) }
 }
 
+/// Reads an immutable transient-table 32-byte view slot without touching `STRIPE`,
+/// using a single 256-bit AVX2 load when available.
+#[inline]
+pub(crate) fn record_words_unstriped(handle: u64) -> [u64; 4] {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if handle & 15 == 0 {
+        // SAFETY: 32-byte transient descriptor slot, at least 16-byte aligned.
+        let v = unsafe {
+            if handle & 31 == 0 {
+                (handle as *const core::arch::x86_64::__m256i).read_volatile()
+            } else {
+                core::arch::x86_64::_mm256_loadu_si256(handle as *const core::arch::x86_64::__m256i)
+            }
+        };
+        // SAFETY: `__m256i` and `[u64; 4]` are both 32 bytes.
+        return unsafe { std::mem::transmute(v) };
+    }
+    // SAFETY: Both arrays have the same size and every bit pattern is valid.
+    unsafe { std::mem::transmute(read_words::<8>(handle)) }
+}
+
 /// Decodes a valid view slot record from 4 pre-read `u64` words.
 #[inline]
 pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
@@ -2274,5 +2295,20 @@ mod placed_view_tests {
             }
             writer.join().unwrap();
         });
+    }
+
+    #[test]
+    fn unstriped_record_words_matches_striped_on_aligned_slots() {
+        #[repr(align(32))]
+        struct Aligned([u32; 16]);
+        let buf = Aligned([
+            VIEW_TAG, 10, 20, 30, 40, 50, 60, 70,
+            VIEW_TAG, 11, 21, 31, 41, 51, 61, 71,
+        ]);
+        let base = buf.0.as_ptr() as u64;
+        // 32-byte aligned slot
+        assert_eq!(record_words_unstriped(base), record_words(base));
+        // 16-byte aligned (not 32-byte aligned) slot
+        assert_eq!(record_words_unstriped(base + 16), record_words(base + 16));
     }
 }
