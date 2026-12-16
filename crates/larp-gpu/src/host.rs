@@ -4388,14 +4388,8 @@ static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
 fn heap_scatter_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        match std::env::var("LARP_HEAP_SCATTER").ok().as_deref().map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("0")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("no") => false,
-            Some(_) => true,
-            None => true,
-        }
+        std::env::var("LARP_HEAP_SCATTER")
+            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }
 

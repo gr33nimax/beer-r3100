@@ -418,10 +418,12 @@ impl Ahead {
 fn async_thin_submit() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
+        // Opt-in only: synchronous thin::submitted is faster and avoids
+        // overloading larp-submit-ahead on <= 8T CPUs.
         let enabled = match std::env::var("LARP_ASYNC_THIN_SUBMIT").ok().as_deref().map(str::trim) {
             Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
             Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
-            _ => crate::host::effective_frame_threads() <= 8,
+            _ => false,
         };
         if enabled {
             tracing::info!("async thin submit (LARP_ASYNC_THIN_SUBMIT=1): thin translation waits run on larp-submit-ahead");
