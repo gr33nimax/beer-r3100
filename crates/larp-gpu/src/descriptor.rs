@@ -1662,6 +1662,19 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// Lock-free record key `(i, generation)` for the view recorded at `handle`.
+#[inline]
+pub(crate) fn view_key(handle: u64) -> Option<(u32, u32)> {
+    if handle == 0 {
+        return None;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG {
+        return None;
+    }
+    Some((i, generation))
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {

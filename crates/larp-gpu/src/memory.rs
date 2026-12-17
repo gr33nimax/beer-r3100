@@ -149,6 +149,10 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Monotonically bumped on every numbered copy creation or frame rollover so
+/// `State::memory_ready` can hit its lock-free per-list cache safely.
+pub(crate) static HANDED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -282,6 +286,7 @@ impl Memory {
                     return Err("no number left for another copy");
                 };
                 self.handed += 1;
+                HANDED_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
                 self.by_shadow.insert(key, n as u32);
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
@@ -583,6 +588,7 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        HANDED_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     for &address in addresses {
         m.name(address);

@@ -988,7 +988,14 @@ fn title_priority_max() -> Option<i32> {
             }
         }
         let logical = effective_frame_threads();
-        if logical <= 12 {
+        if logical <= 8 {
+            tracing::info!(
+                max_priority = 0,
+                logical,
+                "title thread priority capped at NORMAL (0) on <=8T pool so host thin/submit translators (+2) and critical subrender (+1) never get preempted (LARP_TITLE_PRIORITY_MAX=off disables)"
+            );
+            Some(0)
+        } else if logical <= 12 {
             tracing::info!(
                 max_priority = 1,
                 logical,

@@ -1608,7 +1608,17 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     true
 }
 
+/// Monotonically bumped whenever RT structures or heap slots change so `State`
+/// can safely cache `rt::structure` lookups within a command list.
+pub(crate) static STRUCTURE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn structure_epoch() -> u64 {
+    STRUCTURE_EPOCH.load(Ordering::Acquire)
+}
+
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<Structures>> {
+    STRUCTURE_EPOCH.fetch_add(1, Ordering::Release);
     MAP.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -2852,6 +2862,7 @@ static SLOTS_EPOCH: AtomicU64 = AtomicU64::new(0);
 fn heap_slots_mut() -> std::sync::MutexGuard<'static, Option<Slots>> {
     let guard = heap_slots();
     SLOTS_EPOCH.fetch_add(1, Ordering::Relaxed);
+    STRUCTURE_EPOCH.fetch_add(1, Ordering::Release);
     guard
 }
 
