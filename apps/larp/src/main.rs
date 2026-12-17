@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod beer_hooks;
 mod census;
 mod copyback;
 mod first_person_fov;
