@@ -1,6 +1,6 @@
 # Beer (`beer-r3100`) — Low-End / 4C8T CPU Fork of VODKA
 
-**Beer** ([`gr33nimax/beer-r3100`](https://github.com/gr33nimax/beer-r3100)) is a CPU-first performance fork of [VODKA](https://github.com/skuza-oss/vodka) (`v0.7.6` base), licensed under **GPL-3.0-or-later** (see [`LICENSE`](LICENSE)).
+**Beer** ([`gr33nimax/beer-r3100`](https://github.com/gr33nimax/beer-r3100)) is a CPU-first performance fork of [VODKA](https://github.com/skuza-oss/vodka) (`v0.7.7` `6a4f304` base), licensed under **GPL-3.0-or-later** (see [`LICENSE`](LICENSE)).
 
 Every optimization is **hardware-adaptive** (automatically activating on `<= 8` logical threads, dual-CCX Zen 2 cache domains, and `>= 32/48 GiB` RAM hosts) and **environment-overridable**, leaving upstream behavior intact on high-core CPUs.
 
@@ -33,8 +33,8 @@ Measured on **AMD Ryzen 3 3100 (4C/8T Zen 2, 2+2 dual-CCX @ 3.88 GHz) + 64 GiB D
   - `direct_pipeline_cached` on `State`, vertex-subset reuse in `input_buffers`, and TLS 64-call batching for `inc_drawn`/`inc_dispatched` (eliminating per-draw `lock xadd`).
 
 ### 3. Host Submission, Memory & LOD Stability
-- **Baked `<= 8T` Flags:** `LARP_DEFER_LISTS=1`, `LARP_SUBMIT_AHEAD=1`, `LARP_ONE_QUEUE=1`, `LARP_MMCSS_RELAY=1`, `LARP_RT_WHOLE=1`, `LARP_HEAP_GROW_ONE=1`, `LARP_CULL_FIRST=1`, `LARP_LIGHTING_SPLIT_4WAY=0` (`3-way` + `phase=11` split active), `LARP_SUBRENDER_WORKERS=6`.
-- **High-RAM Streaming Caches:** Auto-sizes BCPack in-RAM cache to `8192 MiB` (`LARP_BCPACK_RAM_CACHE_MB`, cap `16384`) and libdeflate zlib working set to `4096 MiB` (`LARP_INFLATE_CACHE_MB`, cap `16384`) on `>= 48 GiB` RAM, subtracted cleanly from title working-set reports (`xmem.rs`).
+- **Baked `<= 8T` Flags:** `LARP_DEFER_LISTS=1`, `LARP_SUBMIT_AHEAD=1`, `LARP_ONE_QUEUE=1`, `LARP_MMCSS_RELAY=1`, `LARP_RT_WHOLE=1`, `LARP_HEAP_GROW_ONE=1`, `LARP_CULL_FIRST=1`, `LARP_LIGHTING_SPLIT_4WAY=0` (opt-in since `v0.7.7` `f87f5a6`, fixing script/lighting hangs with `LARP_RT_PHASE_BOOST`/`LARP_HEAVY_PHASE_BOOST` active on `<= 8T`), `LARP_SUBRENDER_WORKERS=6`.
+- **High-RAM Streaming Caches (`v0.7.7` Hybrid):** Combines `v0.7.7`'s persistent `8192 MiB` plain-ZLIB DirectStorage disk store with Beer's `8192 MiB` CLOCK in-RAM `RamShard` cache (gated strictly to BCPack so plain-ZLIB isn't double-cached) and a `4096 MiB` `libdeflate 1.27` ZLIB working set (`LARP_INFLATE_CACHE_MB`, cap `16384`) on `>= 48 GiB` RAM, subtracted cleanly from title working-set reports (`xmem.rs`).
 - **`LOD_HOLD` (`apps/larp/src/hooks.rs`):** Holds `lod_scale`, `lod_metres`, `small_cull_threshold`, and `vehicle_lod_bias` against frame-1 title resets while avoiding aggressive foliage culling bugs (`lod_scale = 0.25`, `small_cull_threshold = 2`, `tree_tessellation_enabled = off` recommended).
 
 ---
@@ -48,9 +48,10 @@ Verified at `1920x1080`, `DLSS Quality`, Series S, hardware RT enabled:
 | Clean P6 Baseline (`settings.ini`) | 18.70 / 18.80 | 53.54 ms | 12.31 ms | 47 | 597 | 6183 |
 | A/B Priority + `thin=3, chunk=512` | 21.27 / 20.90 | 47.67 ms | 8.35 ms | 45 | 8 (`-98.7%`) | 4794 |
 | A/B + Native Intel XeSS FG `2x` | 23.99 / 24.30 (~48–54 FG) | 42.53 ms | 8.18 ms | 38 | 13 | 4262 |
-| **Beer Phase 6 (`draw.rs` + PGO + Zen 2)** | **24.16 / 24.80** (`>=25 fps`: 8/16) | **41.69 ms** | **6.33 ms (`-48.6%`)** | **13 (`-72%`)** | **6 (`-99.0%`)** | **3450** |
+| **Beer Phase 6 (`v0.7.6` + PGO + Zen 2)** | **24.16 / 24.80** (`>=25 fps`: 8/16, city) | **41.69 ms** | **6.33 ms (`-48.6%`)** | **13 (`-72%`)** | **6 (`-99.0%`)** | **3450** |
+| **Beer `v0.7.7` (`6a4f304` + 2-Stage PGO)** | **21.91 / 21.50** (steady night hwy; up to 28.70; **83–88 FG**) | **51.06 ms** (34.8 hwy) | **7.79 ms** (5.6 hwy) | **0 PSO drops** (`making=0`) | — | **3227** (peak 5355) |
 
-*Open-world 19-minute driving log (`vodka-r3100-last-run.log`, 199 world samples): `avgFPS = 22.98`, `maxFPS = 31.00`, `avgPrep = 9.01 ms`, `gpu_wait_ms = 0.00 ms`.*
+*Open-world 19-minute driving log (`v0.7.6` base, 199 world samples): `avgFPS = 22.98`, `maxFPS = 31.00`, `avgPrep = 9.01 ms`, `gpu_wait_ms = 0.00 ms`. On `v0.7.7`, DXR BLAS compaction cut RT acceleration-structure memory by 56% (`3,570` compacted, `289 -> 126 MiB`) with `8,258 / 11,340 MiB` VRAM and `0` allocations refused/dropped.*
 
 ### Hardware Ceiling Note
 Beer eliminates almost all emulator overhead (`~6.3 ms` prep, `0.5–2.6 ms` world `thin_wait`), leaving ~34 ms inside `game_scarlett_master.exe` itself (RT BVH `pid=78`, shadow cascades, G-buffer traversal, and asset streaming on 4C/8T). Breaking past ~25–30 native FPS in dense city traffic requires either RAM/CPU overclocking (Zen 2 FCLK/DDR4 timing tuning) or upgrading to a 6–8 core unified-L3 AM4 CPU (e.g. Ryzen 5 5600 / 5700X3D).
