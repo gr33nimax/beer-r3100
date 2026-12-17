@@ -3,7 +3,12 @@ setlocal
 
 set "ROOT=%~dp0"
 set "RELEASE_DIR=%ROOT%target\release"
-set "GAME_EXE=D:\Downloads\TorrentDownloads\GTA.6.Recomp-InsaneRamZes\Game\game_scarlett_master.exe"
+if not "%~1"=="" (
+    set "GAME_EXE=%~1"
+    shift
+) else if not defined GAME_EXE (
+    set "GAME_EXE=%ROOT%..\..\..\Game\game_scarlett_master.exe"
+)
 
 if not exist "%RELEASE_DIR%\vodka.exe" (
     echo [ERROR] "%RELEASE_DIR%\vodka.exe" not found.

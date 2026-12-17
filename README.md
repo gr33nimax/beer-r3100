@@ -1,4 +1,14 @@
-# VODKA
+# Beer (`beer-r3100`)
+
+**High-performance CPU-first fork of [VODKA](https://github.com/skuza-oss/vodka) (upstream `v0.7.6` base) tailored for 4C/8T Zen 2 (Ryzen 3 3100 dual-CCX) and other low-end CPUs running on Windows D3D12.**
+
+> **What makes Beer different?** On 4-core / 8-thread CPUs paired with mid-range RTX GPUs (RTX 3060 12 GB, 72–83% GPU load, `gpu_wait = 0.00 ms`), stock compatibility layers choke on thread preemption, global descriptor mutexes, and CCX contention long before the GPU is saturated. Beer introduces a 4-tier OS priority pyramid (`HIGHEST` thin translators + submit-ahead, capped title job threads, CCX1 background isolation), eliminates lock-heavy per-draw hot paths in `draw.rs`/`rt.rs`/`memory.rs`, cuts frame prep time nearly in half (`12.31 ms -> 6.33 ms`), slashes `>15 ms` translation stalls by **99%** (`597 -> 6`), and ships a `-C target-cpu=znver2` + Fat LTO + 2-stage PGO toolchain.
+>
+> See **[`README-FORK.md`](README-FORK.md)** for full architecture notes, benchmarks, environment flags, and build/PGO guides.
+
+---
+
+# VODKA (Upstream Base)
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
@@ -166,7 +176,17 @@ All five shader/hook toggles default to **On** (leaving the title's look and ful
 
 Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S preset, **1920×1080**, **DLSS Quality (Preset K)**, **Hardware Ray Tracing ON**, **Native / Frame Generation OFF**, 8 subrender workers, warm caches:
 
-### VODKA v0.4.0 vs LarpCity `v1.2.6-rc.2` (Back-to-Back Warm Runs, `-NoCardTimes`)
+### Beer (`beer-r3100`)
+
+**High-performance CPU-first fork of [VODKA](https://github.com/skuza-oss/vodka) (upstream `v0.7.6` base) tailored for 4C/8T Zen 2 (Ryzen 3 3100 dual-CCX) and other low-end CPUs running on Windows D3D12.**
+
+> **What makes Beer different?** On 4-core / 8-thread CPUs paired with mid-range RTX GPUs (RTX 3060 12 GB, 72–83% GPU load, `gpu_wait = 0.00 ms`), stock compatibility layers choke on thread preemption, global descriptor mutexes, and CCX contention long before the GPU is saturated. Beer introduces a 4-tier OS priority pyramid (`HIGHEST` thin translators + submit-ahead, capped title job threads, CCX1 background isolation), eliminates lock-heavy per-draw hot paths in `draw.rs`/`rt.rs`/`memory.rs`, cuts frame prep time nearly in half (`12.31 ms -> 6.33 ms`), slashes `>15 ms` translation stalls by **99%** (`597 -> 6`), and ships a `-C target-cpu=znver2` + Fat LTO + 2-stage PGO toolchain.
+>
+> See **[`README-FORK.md`](README-FORK.md)** for full architecture notes, benchmarks, environment flags, and build/PGO guides.
+
+---
+
+# VODKA (Upstream Base) v0.4.0 vs LarpCity `v1.2.6-rc.2` (Back-to-Back Warm Runs, `-NoCardTimes`)
 
 | Benchmark | **VODKA v0.4.0** | LarpCity `v1.2.6-rc.2` (`06c7b857`) | Gain |
 | --- | ---: | ---: | ---: |

@@ -1,85 +1,97 @@
-# VODKA — Ryzen 3 3100 / Zen 2 / High-RAM Fork (`vodka-r3100`)
+# Beer (`beer-r3100`) — Low-End / 4C8T CPU Fork of VODKA
 
-CPU-focused optimization fork of [VODKA](https://github.com/...) (`upstream-v0.7.5`, commit `926b76c`), licensed under **GPL-3.0-or-later** (see [`LICENSE`](LICENSE)).
+**Beer** ([`gr33nimax/beer-r3100`](https://github.com/gr33nimax/beer-r3100)) is a CPU-first performance fork of [VODKA](https://github.com/skuza-oss/vodka) (`v0.7.6` base), licensed under **GPL-3.0-or-later** (see [`LICENSE`](LICENSE)).
 
-Every optimization in this fork is **hardware-adaptive** (triggered automatically on `<= 8` logical threads, dual-CCX cache domains, `>= 32/48 GiB` RAM, or `>= 9 GiB` VRAM) and **environment-overridable** so stock defaults remain intact via env vars.
+Every optimization is **hardware-adaptive** (automatically activating on `<= 8` logical threads, dual-CCX Zen 2 cache domains, and `>= 32/48 GiB` RAM hosts) and **environment-overridable**, leaving upstream behavior intact on high-core CPUs.
 
-## Target Bottleneck Profile
+---
 
-Measured on AMD Ryzen 3 3100 (4C/8T, Zen 2, 2+2 dual-CCX), 64 GiB DDR4, RTX 3060 12 GiB, DRAM-less SATA SSDs:
-- Primary bottleneck was CPU frame prep (`thin_wait_ms` ~33 ms median + `prep_ms` ~14 ms median, while `gpu_wait_ms` was ~0 ms).
-- Secondary bottleneck was DRAM-less SATA SSD read/write contention + small RAM caches causing streaming hitches while driving.
+## Why Beer Exists (The Problem & The Fix)
 
-## Key Changes
+Measured on **AMD Ryzen 3 3100 (4C/8T Zen 2, 2+2 dual-CCX @ 3.88 GHz) + 64 GiB DDR4 + NVIDIA RTX 3060 12 GiB** at `1920x1080` (`DLSS Quality`, Series S, hardware RT ON):
 
-### 1. CPU Threading, Dual-CCX Affinity & `<= 8T` Scheduling
-- **Zen 2 Dual-CCX placement** (`crates/larp-hle/src/modules/placement.rs`, `crates/larp-gpu/src/host.rs`): detects equal-sized L3 cache domains via `GetLogicalProcessorInformationEx` without setting `background_ecores_count() > 0` (preserving 2-worker `dstorage` CPU limits). Places background helpers (`dstorage store`, `larp-reaper`, `Mip`/`Ahead` streaming workers, relay helpers) onto the secondary CCX and sets `SetThreadIdealProcessor` for frame/GPU relay threads on the primary CCX.
-- **Allocator commit tuning** (`apps/larp/src/main.rs`): uses `MI_OPTION_PURGE_DELAY = 5000` and `MI_OPTION_PAGE_COMMIT_ON_DEMAND = 0` on `>= 32 GiB` hosts to avoid 200 ms `VirtualFree`/zero-page fault churn.
-- **Subrender & Thin-List scheduling** (`apps/larp/src/subrender.rs`, `crates/larp-gpu/src/list/thin.rs`): keeps `6` subrender recording workers on `<= 12T` so Lighting Split (defaulting to 3-way instead of 4-way on `<= 8T` to avoid oversubscription) and Phase 11 Split stay active while keeping `fast_pop` and `a2_first` ON; optimizes `LIGHT_SYNC` with an atomic `LIGHT_WAITERS` counter + 32-step spin loop; defaults `LARP_DEFER_LISTS` ON with `3` thin workers (`LARP_THIN_PRIORITY=above_normal`), `chunk=384` + 8-entry MRU ref ring on `<= 8T`.
-- **HLE Audio, Input & Relay Core Spreading** (`crates/larp-hle/src/modules/placement.rs`, `audio.rs`, `apu/workers.rs`, `gameinput.rs`, `gameinput/{sdl,haptics,mnk}.rs`): spreads `prefer_primary_ccx()` relay threads across physical CCX0 cores (`0, 2, 1, 3`); caps XMA/APU to `1` worker on `<= 8T` (4 ms XMA active rest) isolated to secondary CCX (`bind_background_ecores`); replaces 244-key `0x08..=0xFE` Win32 `GetAsyncKeyState` scan with a compact `KEYBOARD_VKS` table; throttles SDL hotplug polling (`500 ms`) & idle sleep (`250 ms` without pad / `4 ms` with pad); activates DualSense `haptics` ring capture only when USB 4-channel endpoint plays; deduplicates idle `bindings.ini` reads with metadata checks while preserving two-read debounce; backs off idle rumble polling to `64 ms`.
-- **Pipeline, Shadow & RT Hot Paths** (`crates/larp-gpu/src/pipeline/make.rs`, `pipeline/host.rs`, `shadow.rs`, `rt.rs`, `draw.rs`): caps `in_world_requested_cap()` to `1` on `<= 8T` with foreground priority inheritance (`wait_for`); uses `2` `larp-wide` shadow workers on `<= 8T`; batches RT header (`24B`) and geometry (`56B`) VEH reads (`5->1` and `10->1`); caches `GetRaytracingAccelerationStructurePrebuildInfo` per thread across BLAS/TLAS refits without cloning geometries on hit; precomputes `HostPipeline` bind flags (`any_lists`, `any_promoted_*`), skips duplicate `seen.textures_now`, and skips `bump_indirect_epoch` on read-only/image-only compute dispatches.
-- **NVIDIA DXCache & PGO Lifecycle Flush** (`crates/larp-gpu/src/drivercache.rs`, `crates/larp-hle/build.rs`, `lifecycle.rs`): skips automatic DXCache working-set trimming on `>= 48 GiB` RAM; flushes LLVM `.profraw` via `__llvm_profile_write_file()` inside `lifecycle::end()` before `TerminateProcess` when built with `-C profile-generate`.
+- **The Bottleneck:** The RTX 3060 runs at `72–83%` load (`gpu_wait_ms = 0.00 ms`) while the 4C/8T CPU sits pinned at `99–100%`. In stock scheduling, `larp-list` only spawned 2 workers alternating `NORMAL <-> ABOVE_NORMAL` while 6 game subrender threads ran at `ABOVE_NORMAL`. Windows preempted `2.1 ms` translation bursts into `14–32 ms` stalls (`597` stalls `>15 ms` over 75s), while per-draw mutexes (`VIEWS`, `MEMORY`, `MAP`, `HEAP_SLOTS`, `list.deferred`) burned ~20,000 cycles/call.
+- **What Beer Does:** Eliminates emulator-side scheduling preemption and lock contention on every draw call so the CPU budget goes almost exclusively to the game engine itself.
 
-### 2. Host Submission (`prep_ms`) Hot-Path Reduction & Baked `<= 8T` Flags
-- **Submit-ahead, One-Queue & Heap Scatter** (`crates/larp-gpu/src/submitahead.rs`, `queues.rs`, `host.rs`, `sparse.rs`, `staging.rs`, `resource/texture_at_cache.rs`): defaults `LARP_SUBMIT_AHEAD=1`, `LARP_ONE_QUEUE=1`, `LARP_MMCSS_RELAY=1`, and `LARP_RT_WHOLE=1` (on `<= 8T` + `>= 10 GiB` VRAM) plus `LARP_HEAP_SCATTER=1`, `LARP_TEXTURE_AT_CACHE=1`, and `LARP_UPLOAD_TAILS=1` (all env-overridable).
-- **Single Copy-Queue Drain & Pending Close** (`crates/larp-gpu/src/host.rs`): skips speculative early copy-queue drain/signal when `effective_frame_threads() <= 8` (draining once in the late pass); sets `pending_close_limit()` to `0` when thin lists are active on `<= 8T`; deduplicates consecutive identical `defer_gpu_write` entries; replaces $O(R^2)$ range dedup with sort+dedup above 8 entries; guards empty `PLANNED` TLS checks.
-- **Lock-free region lookups & small buffers** (`crates/larp-gpu/src/regions.rs`, `shadow.rs`, `watch.rs`, `draw.rs`, `heapfeed.rs`, `renderopt.rs`, `descriptor/stage.rs`): lock-free snapshots for `in_wc_heap` / `meets_wc_heap` / `in_coherent`, `FastSet`/`FastMap` in `shadow.rs`, TLS vector reuse in `watch.rs`, `SmallVec<[u32; 16]>` in `draw.rs`, tighter `writers_done` spin bound (`16`), and striped descriptor sweep / view mirror / release-held defaults ON.
+---
 
-### 3. 64 GiB RAM Exploitation & Streaming
-- **Working-set accounting** (`crates/larp-hle/src/modules/xmem.rs`): subtracts emulator-managed RAM layer caches from `XMemGetWorkingSetStatistics` so the title never sees emulator caches eat into console memory headroom.
-- **BCPack RAM cache & SATA SSD write coalescing** (`crates/larp-hle/src/modules/dstorage/store.rs`): 16-shard CLOCK `RamCache` (`LARP_BCPACK_RAM_CACHE_MB`, default `8192 MiB` on `>= 48 GiB`), RAM-first lookup + disk promotion, background I/O priority (`THREAD_MODE_BACKGROUND_BEGIN`), and single coalesced `write_all_at` per batch.
-- **Inflate cache & DStorage lock-free guard** (`crates/larp-hle/src/modules/dstorage/inflate_cache.rs`, `dstorage.rs`): `4096 MiB` inflate cache on `>= 48 GiB` (`16384` entries, `16 MiB` max record) and `RAW_ADDR_IN_FLIGHT` RAII fast-path.
-- **GPU Pager, Mips & Batch Detile** (`crates/larp-gpu/src/pager.rs`, `mips.rs`, `texevents.rs`, `detile_gpu.rs`, `apps/larp/src/hooks.rs`): fixes `LARP_ARENA_KEEP` clamping, raises `WARM_CAP_NORMAL` to `2048 MiB` on `>= 48 GiB`, raises `kept_limit` (`1536 MiB` on `>= 9 GiB` VRAM), `POOL_BYTES` (`256 MiB`), `STAGED_MAX` (`512 MiB`), defaults `VODKA_BATCH_DETILE` and `LARP_ADAPTIVE_MIP_LIMITS` ON, and lowers streaming worker priority (`BELOW_NORMAL`).
+## Key Architecture Optimizations (Through Phase 6)
 
-## Environment Variables (New / Updated Defaults)
+### 1. 4-Tier OS Priority Pyramid & `<= 8T` Threading
+- **`larp-list` (`crates/larp-gpu/src/list/thin.rs`):** On `4C/8T` (`logical <= 8`, `physical == 4`), scales deferred translators from `2 -> 3` threads with `512`-word work-stealing chunks (down from `1024`) and introduces `PriorityMode::Highest` (`THREAD_PRIORITY_HIGHEST`, `+2`), pinned cleanly at startup with zero per-chunk `SetThreadPriority` thrashing.
+- **`larp-submit-ahead` (`crates/larp-gpu/src/submitahead.rs`):** Runs at `THREAD_PRIORITY_HIGHEST (+2)` alongside `larp-list` so GPU submission never blocks behind title job workers.
+- **Title Priority Cap (`crates/larp-hle/src/modules/placement.rs`):** Automatically caps `LARP_TITLE_PRIORITY_MAX` at `NORMAL (0)` on `<= 8T` pools so guest worker threads cannot preempt GPU translators (`+2`) or critical subrender passes (`+1`: `pid=78` RT BVH, `pid=1` Lighting splits, `pid=25/76/11`).
+- **Dual-CCX Isolation (`placement.rs`):** Detects 2+2 Zen 2 L3 domains via `GetLogicalProcessorInformationEx` and pins background `dstorage` decompression & in-world pipeline compile workers to CCX1 (`4–7`, `LARP_BG_CCX=1`, keeping `LARP_BG_CCX=1` enforced after A/B testing proved CCX0/CCX1 mixing hurts frame pacing).
 
-| Variable | Default on 8T / >=48 GiB | Description |
+### 2. Zero-Lock Draw Hot Path (`draw.rs`, `memory.rs`, `rt.rs`, `descriptor.rs`)
+- **Deferred `VIEWS.lock()` in `promoted_table_view_slot`:** Checks `table_srv_slot_cache` and `placeholder_slots` *before* acquiring the global `VIEWS` Mutex (`descriptor::view_of_record`), removing lock contention across all 3 `larp-list` workers.
+- **Non-Wiping 4-Way `PromotedStageCache`:** Expands associativity `2 -> 4` ways and moves `indirect_epoch` and `texture_writes` from the global cache epoch to per-entry flags (`has_indirect`, `has_textures`), stopping compute dispatches and RT/UAV transitions from flushing unrelated graphics stages.
+- **Multi-Table `own_table_cache` & Stack Fast Paths:** Removes the `single_table_stage` gate so multi-table shaders reuse `Source::Own` descriptor slabs cleanly; adds single-pick stack slice fast path skipping `sort_unstable`/`dedup`; adds O(1) stack lookup for `made` slots in `user_data`.
+- **Lock-Free Per-List State Caches:**
+  - `memory_ready` cache validated via atomic `memory::HANDED_EPOCH`, frame, and root slice match (zero `MEMORY.lock()` / `list.deferred` locks on repeat draws).
+  - 4-entry `rt::structure` cache validated via atomic `rt::STRUCTURE_EPOCH` + lock-free `descriptor::view_key()` (zero `VIEWS.lock()`, `MAP.read()`, `HEAP_SLOTS.lock()` on repeat RT draws).
+  - `direct_pipeline_cached` on `State`, vertex-subset reuse in `input_buffers`, and TLS 64-call batching for `inc_drawn`/`inc_dispatched` (eliminating per-draw `lock xadd`).
+
+### 3. Host Submission, Memory & LOD Stability
+- **Baked `<= 8T` Flags:** `LARP_DEFER_LISTS=1`, `LARP_SUBMIT_AHEAD=1`, `LARP_ONE_QUEUE=1`, `LARP_MMCSS_RELAY=1`, `LARP_RT_WHOLE=1`, `LARP_HEAP_GROW_ONE=1`, `LARP_CULL_FIRST=1`, `LARP_LIGHTING_SPLIT_4WAY=0` (`3-way` + `phase=11` split active), `LARP_SUBRENDER_WORKERS=6`.
+- **High-RAM Streaming Caches:** Auto-sizes BCPack in-RAM cache to `8192 MiB` (`LARP_BCPACK_RAM_CACHE_MB`, cap `16384`) and libdeflate zlib working set to `4096 MiB` (`LARP_INFLATE_CACHE_MB`, cap `16384`) on `>= 48 GiB` RAM, subtracted cleanly from title working-set reports (`xmem.rs`).
+- **`LOD_HOLD` (`apps/larp/src/hooks.rs`):** Holds `lod_scale`, `lod_metres`, `small_cull_threshold`, and `vehicle_lod_bias` against frame-1 title resets while avoiding aggressive foliage culling bugs (`lod_scale = 0.25`, `small_cull_threshold = 2`, `tree_tessellation_enabled = off` recommended).
+
+---
+
+## Measured Benchmarks (Ryzen 3 3100 + RTX 3060 12 GiB + 64 GiB RAM)
+
+Verified at `1920x1080`, `DLSS Quality`, Series S, hardware RT enabled:
+
+| Stage | Native FPS (`avg / med`) | Frame Time (`avg`) | `prep_ms` (`avg`) | In-World Hitches | Slow `thin >15ms` Traces | Avg Draws |
+| --- | --- | --- | --- | --- | --- | --- |
+| Clean P6 Baseline (`settings.ini`) | 18.70 / 18.80 | 53.54 ms | 12.31 ms | 47 | 597 | 6183 |
+| A/B Priority + `thin=3, chunk=512` | 21.27 / 20.90 | 47.67 ms | 8.35 ms | 45 | 8 (`-98.7%`) | 4794 |
+| A/B + Native Intel XeSS FG `2x` | 23.99 / 24.30 (~48–54 FG) | 42.53 ms | 8.18 ms | 38 | 13 | 4262 |
+| **Beer Phase 6 (`draw.rs` + PGO + Zen 2)** | **24.16 / 24.80** (`>=25 fps`: 8/16) | **41.69 ms** | **6.33 ms (`-48.6%`)** | **13 (`-72%`)** | **6 (`-99.0%`)** | **3450** |
+
+*Open-world 19-minute driving log (`vodka-r3100-last-run.log`, 199 world samples): `avgFPS = 22.98`, `maxFPS = 31.00`, `avgPrep = 9.01 ms`, `gpu_wait_ms = 0.00 ms`.*
+
+### Hardware Ceiling Note
+Beer eliminates almost all emulator overhead (`~6.3 ms` prep, `0.5–2.6 ms` world `thin_wait`), leaving ~34 ms inside `game_scarlett_master.exe` itself (RT BVH `pid=78`, shadow cascades, G-buffer traversal, and asset streaming on 4C/8T). Breaking past ~25–30 native FPS in dense city traffic requires either RAM/CPU overclocking (Zen 2 FCLK/DDR4 timing tuning) or upgrading to a 6–8 core unified-L3 AM4 CPU (e.g. Ryzen 5 5600 / 5700X3D).
+
+---
+
+## Key Environment Variables
+
+| Variable | Default (`<= 8T` / `>= 48 GiB`) | Purpose |
 | --- | --- | --- |
-| `LARP_BCPACK_RAM_CACHE_MB` | `8192` (`2048` on >=32 GiB, `0` below) | In-RAM BCPack cache budget in MiB |
-| `LARP_DEFER_LISTS` | `1` (3 workers on `<= 8T`) | Deferred command-list recording |
-| `LARP_THIN_CHUNK` | `384` | Thin-list worker chunk size |
-| `LARP_THIN_PRIORITY` | `above_normal` on `<= 8T` | Translator thread priority mode |
-| `LARP_SUBMIT_AHEAD` | `1` on `<= 8T` (when `late`) | Offload D3D12 `ExecuteCommandLists` submission |
-| `LARP_ONE_QUEUE` | `1` on `<= 8T` | Route compute queue to graphics host queue (no cross-queue waits) |
-| `LARP_HEAP_SCATTER` | `1` | GPU compute scatter for descriptor heaps |
-| `LARP_RT_WHOLE` | `1` on `<= 8T` + `>= 10 GiB` VRAM | Whole RT buffers instead of tiled |
-| `LARP_TEXTURE_AT_CACHE` | `1` | Bounded per-thread placed texture lookup cache |
-| `LARP_UPLOAD_TAILS` | `1` | Tail reuse in staging upload arenas |
-| `LARP_MMCSS_RELAY` | `1` on `<= 8T` | Windows MMCSS `"Games"` boost for relay/land threads |
-| `LARP_LIGHTING_SPLIT_4WAY` | `0` on `<= 8T` (`3-way` active) | Avoids 4th lighting thread oversubscription on 4C/8T |
-| `LARP_SUBRENDER_WORKERS` | `6` on `<= 12T` | Subrender recording threads (keeps splits active) |
-| `LARP_SUBRENDER_FAST_POP` | `1` | Fast subrender queue pop |
-| `LARP_SUBRENDER_A2_FIRST` | `1` | Prioritise secondary subrender pass |
-| `LARP_IN_WORLD_PIPELINE_WORKERS` | `1` on `<= 8T` | Background PSO compile workers in-world |
-| `LARP_SENDPREP` | `0` on `<= 8T` | Asynchronous send-prep thread |
-| `LARP_DRIVER_CACHE_TRIM` | `0` on `>= 48 GiB` | Trim NVIDIA DXCache working set |
-| `LARP_ARENA_KEEP` | `2048` MiB on `>= 48 GiB` | Warm GPU pager arena cache budget |
-| `LARP_ADAPTIVE_MIP_LIMITS` | `1` on `<= 8T` | Adaptive mip streaming limits |
-| `VODKA_BATCH_DETILE` | `1` | Batched GPU detile dispatch |
+| `LARP_THIN_THREADS` | `3` on `4C/8T` (`8, 4`) | Deferred command-list translator worker count |
+| `LARP_THIN_CHUNK` | `512` on `<= 8T` | Words buffered before handing off a chunk |
+| `LARP_THIN_PRIORITY` | `highest` (`+2`) on `<= 8T` | `0/normal`, `1/above`, `2/highest`, or `demand` |
+| `LARP_TITLE_PRIORITY_MAX` | `0` (`NORMAL`) on `<= 8T` | Caps guest `SetThreadPriority` escalation (`off` disables) |
+| `LARP_BG_CCX` | `1` (dual-CCX) | Isolates background workers to secondary L3 CCX (`4–7`) |
+| `LARP_LOD_HOLD` | `1` | Preserves `lod_scale`, `lod_metres`, `small_cull_threshold` |
+| `LARP_BCPACK_RAM_CACHE_MB` | `8192` (`<= 16384`) | In-RAM decoded BCPack asset cache budget (MiB) |
+| `LARP_INFLATE_CACHE_MB` | `4096` (`<= 16384`) | In-RAM decoded zlib working set budget (MiB) |
+| `LARP_DSTORAGE_WORKERS` | `2` (`+2` burst) | DirectStorage decompression worker count |
 
-## Measured Benchmarks (Ryzen 3 3100 + RTX 3060 12 GB + 64 GB RAM, 1920x1080 DLSS Quality + 2x FG + RT ON)
+---
 
-| Build Stage | All In-World Native FPS (avg / med) | Effective Output w/ 2x FG | Frame Time (med) | `prep_ms` (med) | Steady Cell (`3k-5k` draws) |
-| --- | --- | --- | --- | --- | --- |
-| Stock Baseline (user-reported before fork) | 20–26 (FG broken) | 20–26 FPS | — | — | — |
-| v1 Initial (`ef7e9bb`) | 19.60 / 19.8 | ~39.6 FPS | 50.6 ms | 10.1 ms | 19.4 / 19.5 FPS (`54.91 ms` avg) |
-| v1 Tuned Stage 0 (`a7a2027`) | 22.10 / 22.4 | ~44.8 FPS | 45.4 ms | — | — |
-| v2 Code + PGO + `nvprofile` (v1 `settings.ini`) | 22.34 / 22.40 | ~44.8 FPS | 44.65 ms | 8.15 ms | 22.47 / 22.50 FPS (4k–5k draws) |
-| **v2 Final (Code + PGO + `nvprofile` + Max-CPU `settings.ini`)** | **24.39 / 23.40** (peaks **39.5**) | **~47–49 FPS** (peaks **79 FPS**) | **42.80 ms** | **7.45 ms** | **23.68 / 24.10 FPS** (`42.10 ms`) |
+## Quick Start (Build, PGO, Launch)
 
-## Quick Start
-
-1. **Build** (`target-cpu=znver2` + Fat LTO + `shader-replace` staging):
+1. **Build (`-C target-cpu=znver2` + Fat LTO):**
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\scripts\build-r3100.ps1
    ```
-2. **One-time Admin Setup** (NVIDIA shader heap profile + explicit HAGS):
-   Run `setup-admin-once.cmd` as Administrator once (reboot if `HwSchMode` changed).
-3. **Launch** (`Series S + DLSS Quality + 2x FG`, stages all local runtimes):
-   Run `launch-vodka-r3100.cmd`. Logs are written to `%LOCALAPPDATA%\larp\vodka-r3100-last-run.log`.
-4. **Optional 2-Stage PGO**:
+2. **Optional 2-Stage PGO (recommended):**
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\scripts\build-pgo-r3100.ps1 -Stage Instrument
-   # Launch via launch-vodka-r3100.cmd, drive through the city for 2-3 minutes, exit cleanly
+   # Play/drive through the city for ~2 minutes via launch-vodka-r3100.cmd, exit cleanly
    powershell -ExecutionPolicy Bypass -File .\scripts\build-pgo-r3100.ps1 -Stage Finalize
    ```
+3. **One-time Admin Setup** (NVIDIA shader heap profile + HAGS `HwSchMode=2`):
+   Run `setup-admin-once.cmd` as Administrator once.
+4. **Launch:**
+   Pass your game executable path as an argument or set `GAME_EXE`:
+   ```powershell
+   set GAME_EXE=X:\Path\To\game_scarlett_master.exe
+   .\launch-vodka-r3100.cmd
+   ```
+   - **Frame Generation:** Supports VODKA's native **Intel XeSS FG (`2x`)** (`frame_generator = xess` using `xess\libxess_fg.dll` + `libxell.dll`) or **MFG Unlocker** (`frame_generator = dlss`, hotkey `Backspace`; copy `libxess_fg.dll` + `libxell.dll` into `target\release\mfg\RTXMFG-XeSS\` if using standalone XeMFG).
+   - **Recommended Visuals for 4C/8T:** `frame_rate = 30`, `upscaler = dlss`, `upscaler_mode = quality`, `frame_generation = 2x`, `neural_rendering = off`, `tree_tessellation_enabled = off`, `lod_scale = 0.25`, `small_cull_threshold = 2`, `crowd_density = 25%`, `traffic_density = 25%`.
