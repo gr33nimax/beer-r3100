@@ -690,6 +690,26 @@ pub struct SettingsManager {
     pub set_slot: usize,
 }
 
+/// World detail fields that the title resets during start-up after settings apply.
+/// `LARP_LOD_HOLD` keeps them at the block's values (`apps/larp` `hooks.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct LodHold {
+    /// The scale's, the cull threshold's and the vehicle bias's copies, in that order.
+    pub copies: [LodCopy; 3],
+    /// Offset in the image of the distance in metres detailed models reach,
+    /// `clamp(scale, 0, 1) * 950 + 50`, which the call after the scale's store makes of it.
+    pub metres: usize,
+}
+
+/// One copy of a block field into its global, in the apply's renderer part.
+#[derive(Debug, Clone, Copy)]
+pub struct LodCopy {
+    pub site: usize,
+    pub bytes: &'static [u8],
+    pub field: usize,
+    pub global: usize,
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -1244,6 +1264,7 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    pub lod_hold: Option<LodHold>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1734,6 +1755,32 @@ const HOOKS: &[Hooks] = &[Hooks {
         pending_flag_at: 0x2488,
         restart_flag_at: 0x248B,
         set_slot: 0x40,
+    }),
+    lod_hold: Some(LodHold {
+        copies: [
+            // vmovss xmm0, [rsi+0D4h]; vmovss [rip+7F1ABE6h], xmm0.
+            LodCopy {
+                site: 0x224_360A,
+                bytes: &[0xC5, 0xFA, 0x10, 0x86, 0xD4, 0x00, 0x00, 0x00, 0xC5, 0xFA, 0x11, 0x05, 0xE6, 0xAB, 0xF1, 0x07],
+                field: 0x524,
+                global: 0xA15_E200,
+            },
+            // vmovss xmm0, [rsi+10Ch]; vmovss [rip+46061EBh], xmm0.
+            LodCopy {
+                site: 0x224_3651,
+                bytes: &[0xC5, 0xFA, 0x10, 0x86, 0x0C, 0x01, 0x00, 0x00, 0xC5, 0xFA, 0x11, 0x05, 0xEB, 0x61, 0x60, 0x04],
+                field: 0x55C,
+                global: 0x684_984C,
+            },
+            // vmovss xmm0, [rsi+184h]; call the setter at title+0x5EEF340.
+            LodCopy {
+                site: 0x224_3720,
+                bytes: &[0xC5, 0xFA, 0x10, 0x86, 0x84, 0x01, 0x00, 0x00, 0xE8, 0x13, 0xBC, 0xCA, 0x03],
+                field: 0x5D4,
+                global: 0x8FE_0850,
+            },
+        ],
+        metres: 0x6B5_20B0,
     }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.

@@ -2347,6 +2347,16 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
     // read whole on this thread.
     unsafe { larp_hle::settings::applying(settings as *mut u8) };
+    if let Some(l) = LOD_HOLD.get() {
+        // SAFETY: the caller's writable settings block; four-byte f32 fields inside it.
+        let field = |at: usize| unsafe { ((settings + at) as *const f32).read_unaligned() };
+        let scale = field(l.copies[0].field);
+        let held = [scale, lod_metres(scale), field(l.copies[1].field), field(l.copies[2].field)];
+        for (slot, value) in LOD_HELD.iter().zip(held) {
+            slot.store(value.to_bits(), Ordering::Relaxed);
+        }
+        LOD_ASKED.store(true, Ordering::Release);
+    }
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
@@ -2495,6 +2505,71 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
+    if !matches!(
+        std::env::var("LARP_LOD_HOLD").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+    ) {
+        lod_hold(blake3_hex, base);
+    }
+}
+
+static LOD_HOLD: std::sync::OnceLock<larp_game::hooks::LodHold> = std::sync::OnceLock::new();
+static LOD_HELD: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+static LOD_ASKED: AtomicBool = AtomicBool::new(false);
+
+fn lod_metres(scale: f32) -> f32 {
+    scale.clamp(0.0, 1.0) * 950.0 + 50.0
+}
+
+/// Keeps `lod_scale`, its derived distance in metres, `small_cull_threshold`,
+/// and `vehicle_lod_bias` at what `settings_applied` wrote when the title resets
+/// them during loading (`LARP_LOD_HOLD=0` disables).
+fn lod_hold(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_hold) else {
+        tracing::warn!("lod hold: none for this build (LARP_LOD_HOLD): the title's LOD settings are not held");
+        return;
+    };
+    for c in &l.copies {
+        // SAFETY: table is matched by blake3_hex to the executable mapped at `base`.
+        if unsafe { std::slice::from_raw_parts((base + c.site) as *const u8, c.bytes.len()) } != c.bytes {
+            tracing::warn!("lod hold: the apply's copy at title+{:#x} is not the code the table names: nothing held", c.site);
+            return;
+        }
+    }
+    let globals = [l.copies[0].global, l.metres, l.copies[1].global, l.copies[2].global];
+    let _ = LOD_HOLD.set(l);
+    let spawned = std::thread::Builder::new().name("larp-lod-hold".into()).spawn(move || {
+        let mut said = 0usize;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if !LOD_ASKED.load(Ordering::Acquire) {
+                continue;
+            }
+            for (&global, slot) in globals.iter().zip(&LOD_HELD) {
+                let value = slot.load(Ordering::Relaxed);
+                let at = (base + global) as *mut u32;
+                // SAFETY: aligned 4-byte global inside the mapped title data segment.
+                let was = unsafe { at.read_volatile() };
+                if was == value {
+                    continue;
+                }
+                // SAFETY: as above.
+                unsafe { at.write_volatile(value) };
+                if said < 16 {
+                    said += 1;
+                    tracing::info!(
+                        "lod hold: put back title+{global:#x} from {} to {}",
+                        f32::from_bits(was),
+                        f32::from_bits(value)
+                    );
+                }
+            }
+        }
+    });
+    match spawned {
+        Ok(_) => tracing::info!("lod hold: holding lod_scale, lod_metres, small_cull_threshold and vehicle_lod_bias (LARP_LOD_HOLD=1)"),
+        Err(e) => tracing::warn!("lod hold: no thread ({e}): the title's LOD settings are not held"),
+    }
 }
 
 /// Leaves out the darker vignette when aiming or moving fast in the image at `base` when the
@@ -3327,5 +3402,14 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lod_metres_clamps_and_scales_linearly() {
+        assert_eq!(super::lod_metres(-0.5), 50.0);
+        assert_eq!(super::lod_metres(0.0), 50.0);
+        assert!((super::lod_metres(0.25) - 287.5).abs() < 1e-4);
+        assert_eq!(super::lod_metres(1.0), 1000.0);
+        assert_eq!(super::lod_metres(2.0), 1000.0);
     }
 }
