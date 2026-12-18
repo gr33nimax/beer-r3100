@@ -1381,6 +1381,7 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::returned();
     larp_hle::reflex::tick_end();
+    crate::beer_hooks::on_ingame_tick_frame();
     result
 }
 
