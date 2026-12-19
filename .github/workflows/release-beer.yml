@@ -1,0 +1,77 @@
+name: Beer Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*-beer*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: beer-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: beer-r3100-znver2
+
+      - name: Build vodka.exe (Zen 2 + Fat LTO) and stage shader-replace
+        run: .\scripts\build-r3100.ps1
+
+      - name: Package beer-r3100-win64.zip
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'beer-r3100-win64'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item 'target\release\vodka.exe' -Destination $stage -Force
+          Copy-Item 'target\release\shader-replace' -Destination (Join-Path $stage 'shader-replace') -Recurse -Force
+          Copy-Item 'launch-vodka-r3100.cmd' -Destination $stage -Force
+          Copy-Item 'README.md' -Destination $stage -Force
+          Copy-Item 'LICENSE' -Destination $stage -Force
+
+          $zipName = if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            "beer-r3100-$env:GITHUB_REF_NAME-win64.zip"
+          } else {
+            "beer-r3100-win64.zip"
+          }
+          $zipPath = Join-Path $PWD $zipName
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: beer-r3100-win64
+          path: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.ZIP_NAME }}.sha256
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.ZIP_NAME }}.sha256

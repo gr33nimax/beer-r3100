@@ -4,7 +4,7 @@
 
 **CPU-First Low-End / 4C8T Zen 2 Performance Fork of [VODKA](https://github.com/skuza-oss/vodka)**
 
-[![Upstream Base](https://img.shields.io/badge/VODKA_Base-v0.7.7_(6a4f304)-orange?style=for-the-badge)](https://github.com/skuza-oss/vodka)
+[![Upstream Base](https://img.shields.io/badge/VODKA_Base-v0.8.1_(da4549a)-orange?style=for-the-badge)](https://github.com/skuza-oss/vodka)
 [![Target Architecture](https://img.shields.io/badge/Target-Zen_2_%2F_4C8T_x86__64-blue?style=for-the-badge)](scripts/build-r3100.ps1)
 [![Build](https://img.shields.io/badge/Toolchain-Fat_LTO_%2B_2--Stage_PGO-purple?style=for-the-badge)](scripts/build-pgo-r3100.ps1)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-green?style=for-the-badge)](LICENSE)
