@@ -53,12 +53,23 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads (384:
-/// the best of 128, 384, 1024 and 4096 at a heavy spot).
+/// Words after which a stream is handed to the translating threads (512 on
+/// <= 8T Zen 2, else 384; overridable via `LARP_THIN_CHUNK`).
 const CHUNK: usize = 384;
 
 fn chunk() -> usize {
-    CHUNK
+    static WORDS: OnceLock<usize> = OnceLock::new();
+    *WORDS.get_or_init(|| {
+        if let Some(n) = std::env::var("LARP_THIN_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 64)
+        {
+            return n.min(16 * CHUNK);
+        }
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        if cpus <= 8 { 512 } else { CHUNK }
+    })
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -853,12 +864,14 @@ fn handoff(
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
 /// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the default power request.
 /// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
+/// - `Highest` (`2` / `highest` / `high`): `HIGHEST` (+2) pinned for all chunks (default on <= 8T so title/subrender workers at +1 never preempt translation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
     NormalUnthrottled,
     Demand,
     AboveNormal,
+    Highest,
 }
 
 impl PriorityMode {
@@ -869,6 +882,7 @@ impl PriorityMode {
                 "1" | "on" | "true" | "above" | "above_normal" | "always" | "ON" | "TRUE" | "ABOVE" | "ABOVE_NORMAL"
                 | "ALWAYS",
             ) => Self::AboveNormal,
+            Some("2" | "highest" | "high" | "HIGHEST" | "HIGH") => Self::Highest,
             Some(s) if s.eq_ignore_ascii_case("normal-unthrottled") => Self::NormalUnthrottled,
             _ => Self::Demand,
         }
@@ -882,6 +896,7 @@ impl PriorityMode {
         match self {
             Self::Normal | Self::NormalUnthrottled => 0,
             Self::Demand | Self::AboveNormal => 1,
+            Self::Highest => 2,
         }
     }
 
@@ -891,13 +906,18 @@ impl PriorityMode {
             Self::NormalUnthrottled => "normal-unthrottled",
             Self::Demand => "demand_above_normal",
             Self::AboveNormal => "above_normal",
+            Self::Highest => "highest",
         }
     }
 }
 
 fn priority_mode() -> PriorityMode {
     static MODE: OnceLock<PriorityMode> = OnceLock::new();
-    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+    *MODE.get_or_init(|| match std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("auto") => PriorityMode::parse(Some(s)),
+        _ if crate::host::effective_frame_threads() <= 8 => PriorityMode::Highest,
+        _ => PriorityMode::Demand,
+    })
 }
 
 #[inline]
@@ -953,7 +973,8 @@ fn duplicate_current_thread_handle() -> usize {
 fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+        THREAD_PRIORITY_NORMAL,
     };
     let target: HANDLE = if handle != 0 {
         handle as HANDLE
@@ -963,7 +984,15 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    let level = if above_normal {
+        if priority_mode() == PriorityMode::Highest {
+            THREAD_PRIORITY_HIGHEST
+        } else {
+            THREAD_PRIORITY_ABOVE_NORMAL
+        }
+    } else {
+        THREAD_PRIORITY_NORMAL
+    };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     unsafe { SetThreadPriority(target, level) != 0 }
 }
@@ -1697,11 +1726,14 @@ impl Recording {
                 if slot.is_boosted() {
                     if demand_prio && should_demote(required, waiting) {
                         slot.ensure_normal();
-                    } else {
+                    } else if mode != PriorityMode::Highest {
                         let limit = boost_limit(stream_pressure(), waiting);
                         slot.demote_excess(&BOOSTED_WORKERS, limit, set_thread_priority_os);
                     }
-                } else if mode == PriorityMode::AboveNormal || waiting || required && SUBMITTING.load(Acquire) != 0 {
+                } else if matches!(mode, PriorityMode::AboveNormal | PriorityMode::Highest)
+                    || waiting
+                    || required && SUBMITTING.load(Acquire) != 0
+                {
                     slot.boost_if_epoch(ep, true, waiting);
                 }
             }
@@ -1791,7 +1823,7 @@ pub fn set_stream_topology(physical: usize, background: usize) {
 fn threads_for(logical: usize, physical: usize, explicit: Option<usize>) -> usize {
     if let Some(n) = explicit.filter(|&n| n != 0) {
         n.min(MOST_THREADS)
-    } else if logical <= 6 || (1..=4).contains(&physical) {
+    } else if logical <= 6 || (1..=3).contains(&physical) {
         2
     } else if logical <= 8 {
         3
@@ -3460,6 +3492,10 @@ mod scheduler_tests {
             assert_eq!(priority_for(Some(asked)), 1);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
         }
+        for asked in ["2", "highest", "high", " HIGHEST "] {
+            assert_eq!(priority_for(Some(asked)), 2);
+            assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Highest);
+        }
     }
 
     #[test]
@@ -3578,7 +3614,7 @@ mod scheduler_tests {
 
     #[test]
     fn frame_pool_sizing_honours_physical_cores_and_overrides() {
-        for (logical, physical, expected) in [(6, 6, 2), (8, 4, 2), (8, 8, 3), (12, 6, 6),
+        for (logical, physical, expected) in [(6, 6, 2), (8, 4, 3), (8, 8, 3), (12, 6, 6),
             (16, 8, 8), (24, 12, 8)]
         {
             assert_eq!(threads_for(logical, physical, None), expected);
