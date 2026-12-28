@@ -1,135 +1,119 @@
-# Tequila
+# beer-r3100
 
-**[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
+A lean, single-branch build of **[Tequila v0.8.1](https://github.com/recompdev/tequila)** (`7a1051a`) compiled natively for **AMD Zen 2 (`znver2`)** and tuned for **4-core / 8-thread CPUs** (specifically Ryzen 3 3100 + RTX 3060 12 GB).
 
-**Tequila v0.8.0** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
+Includes both rendering engines in one build:
+- **`native` (default in `launch-tequila-r3100.cmd`)** — direct D3D12 PC renderer from Tequila `v0.8.1` (`native/`), built with `-C target-cpu=znver2` and Fat LTO.
+- **`classic`** — the translated D3D12 compatibility runtime with Zen 2 `thin.rs` scheduler defaults and `beer_hooks.rs` CPU hooks for retail `1.0.2.1`.
 
-> **GPU support: NVIDIA RTX recommended.** AMD Radeon and Intel Arc are supported since v0.8 as **early support**: it does not work on every card yet.
-
-> **Free and open-source, GPL-3.0-or-later** ([LICENSE](LICENSE)). Tequila builds on earlier open-source projects: where the code comes from and who made what is in [ATTRIBUTION.md](ATTRIBUTION.md).  
-> **No game files, copyrighted assets, or proprietary NVIDIA/AMD/Intel runtime DLLs are distributed in this repository or its releases.**
-
-## Community & Support
-
-- **Chat, updates & support:** [Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)
-- **Support development:** [Buy Me a Coffee](https://buymeacoffee.com/recompdev)
+> **License:** GPL-3.0-or-later ([LICENSE](LICENSE)). Full upstream and contributor credits are in [ATTRIBUTION.md](ATTRIBUTION.md) (built on [recompdev/tequila](https://github.com/recompdev/tequila), Hustler, Darner, LarpSandwich Native, and earlier VODKA/Beer work).
+>
+> **No game files, copyrighted assets, shader packs, or proprietary GPU runtime DLLs are included in this repository.**
 
 ---
 
-## What's New in v0.8
+## What Changed vs. Upstream Tequila v0.8.1
 
-- **Smoother native version:** more is compiled before play, textures arrive sooner, and frame times are steadier.
-- **Marketplace:** add your own mod sources, then browse, install and update mods in the launcher. It comes without any source.
-- **Search settings** over all tabs with Ctrl+K, and a **Sound** page for the native version.
-- **Sharp Sun & Night Shadows** by Peacerabbit, off by default.
-- **RenoDX HDR** next to HDR10, a **Yellow filter** for the game's warm tint, and four levels for DLSS 5 neural rendering.
-- **Steadier indirect light** and **ray-traced reflections that reach farther** in the native version.
-- **Ray Reconstruction: Off, On or Force on,** in the launcher and in the game.
-- **More mods in the native version,** such as Homestead, TrueKeys and GameInput mods.
-- **Report a problem:** one click makes an anonymized .zip for a bug report. Nothing is sent on its own.
-- **A start that fails says why,** and a new folder plays without a visit to Runtimes.
-- **Coming from v0.7?** Your prepared shaders are used again.
+| File | Change | Applies to |
+| --- | --- | --- |
+| `apps/larp/src/beer_hooks.rs` (+ calls in `main.rs`, `run.rs`, `hooks.rs`) | Retail `1.0.2.1` (`b99f876b…`) 4C/8T CPU hooks: `sysDependencyScheduler` pool sizing (`4,2`), subrender spin cap, tree screen-pixel cull, reactive sync wake, RT BVH / paraboloid / shadow cascade / reflection sky cadence controls, and opt-in adaptive CPU budget (`LARP_BEER_ADAPTIVE=1`) | `classic` |
+| `crates/larp-gpu/src/list/thin.rs` | Zen 2 / `<= 8T` scheduler defaults: `3` translator threads on `4C/8T` (`(8, 4)`), `chunk = 512` words, `PriorityMode::Highest` (`+2`, no demotion/sleep-lower), while preserving env overrides and `> 8T` behavior | `classic` |
+| `scripts/build-tequila-r3100.ps1` | Builds `native/tequila_native.dll`, `native/tequila-native.exe`, and `tequila.exe --features native-pack` sequentially with `-C target-cpu=znver2`, Fat LTO (`codegen-units=1`), Agility SDK `1.620.2` SHA-256 verification, optional `-PipelineList` embedding, and `shader-replace` staging | Build |
+| `launch-tequila-r3100.cmd` | Launcher wrapper supporting `native` (default) and `classic` modes, local runtime auto-detection (`dlss`, `streamline`, `mfg`, `fsr`, `xess`), Zen 2 env defaults, and shared `ACache\larp-cache` | Run |
 
-## What's New in v0.7
-
-No shader rebuild: your shader cache is kept.
-
-- **v0.7.2:** trophies with a page of their own in the launcher, black shadows fixed in Series S mode, sharp roads and walls at flat angles, a new Mods page, and Prepare Shaders for the native version.
-- **Native PC version (experimental, off by default):** made on your PC from your own copy of the game. See [The Native Version](#the-native-version-optional).
-- **Textures arrive faster,** with a limit per frame so that they do not cause hitches.
-- **FPS caps above 60 without Frame Generation:** 80, 100, 120, 144 and 240.
-- **New launcher:** redesigned in its four themes, with a 3D chrome intro and nothing running behind the game.
-- **Smoother Frame Generation 3× and 4×** on RTX 40.
-- **Mods load once the game is ready,** and the icons on the ultrawide pause map are no longer stretched.
-- **Shader progress** shows its speed and the time left.
-
-## What's New in v0.6.0
-
-Shaders are rebuilt once. If you use a preset, press it again once.
-
-- **Max Ray Tracing:** sharper ray traced reflections with DLSS Ray Reconstruction (Beer RR by larp-more-better). The **PS5 Pro** preset turns it on for cards with 12 GB or more.
-- **Smoother:** fewer stutters, none after the pause menu and black screens, less input lag with Frame Generation 2x, less work for the graphics card, less video memory, faster loading.
-- **Intel P+E processors:** better performance in busy scenes with the "Intel P+E cores" profile.
-- **Picture:** draw distance now moves objects too, steadier shadows from the sun and from lamps, and a cleaner interface with Frame Generation.
-- **DualSense:** PS5 haptics and the controller's speaker over USB and Bluetooth; lights of GameSir and other RGB controllers.
-- **Photo Mode pictures** saved to your Pictures folder, and **Discord Rich Presence** (can be turned off).
-- **F9 alerts** only when something is really wrong, and F11 dismisses them.
-
-## What's New in v0.5.2
-
-Hotfix, no shader rebuild: your shader cache is kept.
-
-- **Less grain on shadows** on and around characters (street lamps, car lights and other local lights).
-- **Less lighting, car and texture flicker** with Frame Generation or when VRAM is full (notably on 8 GB cards).
-- **Phone selfie preview** no longer stays black.
-- **Fewer streaming freezes** and less RAM growth in long sessions.
-- **No more missing ground** when VRAM runs out.
-- **Correct VRAM figures** in the F9 overlay.
-
-## What's New in v0.5.0
-
-- **Smoother:** fewer frame hitches (deferred list translation off by default), distant building lights and road textures stream in on time, and the driver shader cache is trimmed while RAM is tight.
-- **Cleaner launcher:** new launcher and in-game overlay design, Unbounded display type, no outlines, new F9 frame-time graph, new background art. F10 now works with the mouse.
-- **Launcher in 14 languages:** pick one in Appearance → Language, or leave it on Auto.
-- **Share settings:** export your graphics and launch options to a file and import a friend's; PS5 Pro preset beside Series S / X.
-- **Visual fixes:** black squares in the sky and with DLSS below Native, flickering textures on RTX 50, moving light on foliage at night, weather stuck on one cycle.
-- **Stability & frame generation:** gym crash/hang fixed, scope/binocular FPS drop fixed, XeSS Frame Generation with proper pacing, DLSS 5 no longer paused by the phone, overlay windows no longer taken for the game window.
-- **Lighter on the CPU:** Intel CPUs no longer take thousands of exceptions a second on a console instruction, per-block global table lock, Reflex pacing that follows CPU load, faster audio, V-Cache CCD pinning on dual-CCD Ryzen.
-- **Memory:** less VRAM used on 8 and 12 GB cards, smaller RT slabs under 10 GB, idle DLSS/RR/FG buffers released, about thirty shaders tuned.
-
-Full release history: [CHANGELOG.md](CHANGELOG.md).
+`apps/larp/src/subrender.rs` is kept unmodified because upstream Tequila `v0.8.1` already leaves worker count at the title's native `5` on CPUs with `< 16` logical threads.
 
 ---
 
-## Recommended Hardware
+## Requirements
 
-| Component | Entry (8–10 GB VRAM) | Recommended (12 GB VRAM) | High-End (16 GB+ VRAM) |
-|---|---|---|---|
-| **GPU** (NVIDIA RTX only) | RTX 20/30/40/50 with 8–10 GB | RTX 4070 / 4070 SUPER / 5070 | RTX 4080 / 4090 / 5070 Ti+ |
-| **CPU** | 6C/12T with AVX2 (`x86-64-v3`) | 8C/16T (Ryzen X3D or Intel Hybrid) | 8C–16C X3D / Intel 13th–14th Gen |
-| **RAM** | 16 GB *(disable pipeline RAM retention if tight)* | 32 GB | 32 GB+ |
-| **Storage** | SSD / NVMe SSD | NVMe SSD | PCIe 4.0 NVMe SSD |
-| **OS** | Windows 10/11 64-bit | Windows 11 64-bit, HAGS + VRR | Windows 11 64-bit, HAGS + VRR |
+- **OS:** Windows 10/11 x64
+- **GPU:** NVIDIA RTX recommended (AMD Radeon and Intel Arc are early support in upstream Tequila `v0.8.x`)
+- **Toolchain:** Rust `1.88+` (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK (`dxc.exe`)
+- **D3D12 Agility SDK `1.620.2`:** `D3D12Core.dll` (SHA-256 `70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0`) placed at `D3D12\D3D12Core.dll` or `target\release\D3D12\D3D12Core.dll` (or passed via `-D3D12Core`)
+- **Optional runtime folders** (placed in `target\release\`): `dlss\`, `dlss-int8\`, `streamline\`, `mfg\`, `fsr\`, `xess\`, `mods\`
 
 ---
 
-## Quick Start & Updating
-
-- **Updating from an earlier Tequila release:** open **`tequila-launcher.exe`** and click the version button at the top right for a 1-click update, or extract **`tequila-win64.zip`** into a fresh folder. Your saves and `settings.ini` are preserved.
-- **Fresh install:** download **`tequila-win64.zip`** from **Releases**, extract it, run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes from the **Runtimes** tab.
-- **First launch:** shaders are compiled once on a fresh install; later launches are fast. Updating from 0.6.0 keeps them.
-- **Mods & advanced tuning:** see [docs/mods.md](docs/mods.md), [docs/frame-warp.md](docs/frame-warp.md), and [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
-
----
-
-## The Native Version (optional)
-
-Tequila can also run the game as a Windows program of its own, made on your PC from your own copy of the game. The classic version stays the default, and it starts by itself whenever the native one cannot.
-
-- **Turn it on:** launcher → **Play** → **Experimental: Native PC renderer** (off by default). Saves, `settings.ini`, key bindings and mods are the same for both.
-- **The first start prepares the game once.** The **Play** tab shows both steps and the time left:
-  1. *Converting the game's shaders*, about 10 minutes on a fast processor.
-  2. *Building pipelines*, a few minutes up to half an hour. **Play now** starts the game and leaves the rest for after you close it.
-- **You can stop at any time** with **Cancel**. What is made is kept, and the next start goes on from there. Later starts have nothing to prepare.
-- **After an update** the shaders are converted again only if the new Tequila makes them differently. **Play now** uses the old ones for that session.
-- **Space:** 7.5 GB free on the drive with Tequila for the first start, of which about 1.5 GB stay in use, and up to 3 GB for pipelines in the cache folder.
-- **Where it is:** everything lies in the `native` folder beside `tequila.exe`. Nothing is written to the game's folder. `native\render.pack` and `native\tequila.exe` are made from your game: do not share them.
-- **Options without effect there:** Kept mips, Texture streaming policy, LOD fade variants, Rain streak barrier fix, Shader Preparation and Lazy Pipeline Compilation belong to parts only the classic version has. The launcher says so at each of them.
-- **If it does not start,** the reason is in the launcher's **Console**; its log is `tequila-native.log` behind **Open Logs Folder** there.
-
-The native version comes from Hustler, Darner and LarpSandwich Native; see [ATTRIBUTION.md](ATTRIBUTION.md).
-
----
-
-## Building from Source (Windows x64)
-
-Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
+## Build
 
 ```powershell
-$env:TEQUILA_BUILD_ID = "0.8.0"
-$env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
-cargo build --release --locked -p larp --bin tequila
-```
-portwatch-verify-rdcogir2tawp
+# Full release build (znver2, Fat LTO, codegen-units=1)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-tequila-r3100.ps1 -Lto fat
 
-The compiled engine binary is output to `target\release\tequila.exe`. It has the classic version alone; `scripts\build-release.ps1` builds the whole package with the native version (`native/`, a workspace of its own).
+# Embed a carried VICPSOS1 pipeline list (recommended for smoother first native run)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-tequila-r3100.ps1 -Lto fat -PipelineList target\release\native\render.pipelines
+
+# Faster iteration build
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-tequila-r3100.ps1 -Lto thin
+```
+
+Outputs:
+- `target\release\tequila.exe` (classic engine + embedded `native` artifacts and `D3D12Core.dll`)
+- `target\release\native\tequila_native.dll` & `tequila-native.exe`
+- `target\release\native\D3D12\D3D12Core.dll`
+- `target\release\shader-replace\` (compiled replacements, retired entries excluded)
+
+Tests for the modified scheduler:
+
+```powershell
+cargo test --locked -p larp-gpu --lib thin::scheduler_tests
+```
+
+---
+
+## Run
+
+```cmd
+:: Native PC renderer (default)
+launch-tequila-r3100.cmd
+
+:: Classic renderer with Zen 2 thin.rs defaults and beer_hooks
+launch-tequila-r3100.cmd classic
+
+:: Explicit game executable path
+launch-tequila-r3100.cmd native "D:\path\to\game_scarlett_master.exe"
+```
+
+### First Run (`native`)
+
+- On the first launch, Tequila builds `native\render.pack` from your own copy of the game and compiles the pipeline list (`render.pipelines`). Nothing is written to the game directory.
+- Upgrading from `v0.7.x` to `v0.8.x` triggers a one-time `render.pack` rebuild; existing saves, `settings.ini`, `bindings.ini`, and mods are preserved.
+- If the native renderer cannot start (for example, mismatched game build hash), Tequila falls back to `classic` and logs the reason.
+
+---
+
+## Key Environment Variables
+
+| Variable | Default in `launch-tequila-r3100.cmd` | Notes |
+| --- | --- | --- |
+| `LARP_ENGINE` | `native` (or `classic`) | Selects renderer engine |
+| `LARP_RESOLUTION` | `1920x1080` | Output resolution |
+| `LARP_SL_BUFFERS` | `3` | Streamline buffer count |
+| `LARP_THIN_THREADS` | `3` | Classic command-list translator threads |
+| `LARP_THIN_PRIORITY` | `highest` | `normal`, `demand`, `above_normal`, or `highest` (`+2`) |
+| `LARP_THIN_CHUNK` | `512` | Words per translator handoff chunk |
+| `LARP_BEER_DEP_WORKERS` | `4,2` | `sysDependencyScheduler` pool worker counts (`classic`) |
+| `LARP_BEER_REACTIVE_SYNC` | `1` | Reactive sync wake hook (`classic`) |
+| `LARP_BEER_SUBRENDER_SPIN_CAP` | `31` | Subrender spin cap (`classic`) |
+| `LARP_BEER_TREE_SCREEN_CULL` | `2.5` | Minimum screen-space tree size (`classic`) |
+| `LARP_BEER_RT_BVH_CADENCE` | `1` | RT BVH update cadence (`1` = every frame) |
+| `LARP_BEER_RT_BVH_SKIN_CAP` | `48` | Max skinned BLAS updates per frame |
+| `LARP_BEER_SHADOW_CASCADE_CADENCE` | `1,1,1,1` | Shadow cascade cadence (`classic`) |
+| `LARP_BEER_PARABOLOID_CADENCE` | `1` | Local paraboloid shadow cadence (`classic`) |
+| `LARP_BEER_REFL_SKY_CADENCE` | `1` | Reflection/sky cubemap cadence (`classic`) |
+| `LARP_BEER_ADAPTIVE` | `0` | Adaptive CPU budget governor (`1` to enable, `classic`) |
+
+---
+
+## Keeping Up With Upstream Tequila
+
+This repository keeps a single branch (`main` on `beer`, tracking local `r3100`) on top of `recompdev/tequila` (`upstream`):
+
+```powershell
+git fetch upstream --tags
+git rebase --onto vX.Y.Z <previous-upstream-tag> r3100
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-tequila-r3100.ps1 -Lto fat -PipelineList target\release\native\render.pipelines
+```
+
+See [CHANGELOG.md](CHANGELOG.md) for upstream Tequila release notes and [native/docs/PC_RENDER.md](native/docs/PC_RENDER.md) for native renderer internals.
