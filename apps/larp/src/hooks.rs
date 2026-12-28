@@ -1690,6 +1690,7 @@ extern "system" fn ingame_ticking<const PLACE: bool>(state: usize) -> usize {
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::returned();
     larp_hle::reflex::tick_end();
+    crate::beer_hooks::on_ingame_tick_frame();
     if PLACE {
         larp_core::thread_policy::exit_critical_tick_thread();
     }

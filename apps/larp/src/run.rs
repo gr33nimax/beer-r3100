@@ -529,6 +529,7 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    crate::beer_hooks::install(&hash, image.base());
     // Other hooks check the entry bytes of the lock and
     // the job pop these replace (`LARP_TTAS_SPINFIX`).
     crate::hooks::spin_fixes(&hash, image.base());
